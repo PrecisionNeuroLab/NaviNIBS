@@ -33,6 +33,47 @@ logger.setLevel(logging.INFO)
 
 
 @attrs.define
+class CameraViewLayer:
+    """
+    Base class for extra graphics drawn in a CameraObjectsView (e.g. provided by an addon).
+
+    `_redraw('toolPositions')` is called after the view has updated its own actors for new tool positions.
+    Layers should not add actors until their first `_redraw`, at which point the plotter is ready.
+    """
+    _key: str
+    _view: CameraObjectsView = attrs.field(repr=False)
+    _actors: dict[str, Actor] = attrs.field(init=False, factory=dict, repr=False)
+
+    @property
+    def key(self):
+        return self._key
+
+    @property
+    def view(self):
+        return self._view
+
+    @property
+    def _plotter(self):
+        return self._view.plotter
+
+    @property
+    def _positionsClient(self):
+        return self._view.positionsClient
+
+    def _getActorKey(self, subKey: str) -> str:
+        return self._key + '_' + subKey
+
+    def _redraw(self, which: str):
+        pass
+
+    def remove(self):
+        with self._plotter.allowNonblockingCalls():
+            for actor in self._actors.values():
+                self._plotter.remove_actor(actor)
+        self._actors.clear()
+
+
+@attrs.define
 class CameraObjectsView(QueuedRedrawMixin):
     _positionsClient: ToolPositionsClient
     _session: Session = attrs.field(repr=False)
@@ -40,6 +81,8 @@ class CameraObjectsView(QueuedRedrawMixin):
     _plotter: DefaultBackgroundPlotter = attrs.field(init=False, repr=False)
 
     _actors: tp.Dict[str, tp.Optional[Actor]] = attrs.field(init=False, factory=dict, repr=False)
+
+    _extraLayers: dict[str, CameraViewLayer] = attrs.field(init=False, factory=dict, repr=False)
 
     finishedAsyncInit: asyncio.Event = attrs.field(init=False, factory=asyncio.Event)
 
@@ -61,6 +104,24 @@ class CameraObjectsView(QueuedRedrawMixin):
     @property
     def session(self):
         return self._session
+
+    @property
+    def positionsClient(self):
+        return self._positionsClient
+
+    @property
+    def extraLayers(self):
+        return self._extraLayers
+
+    def addLayer(self, layer: CameraViewLayer):
+        assert layer.key not in self._extraLayers
+        assert layer.view is self
+        self._extraLayers[layer.key] = layer
+        self._queueRedraw('toolPositions')
+
+    def removeLayer(self, key: str):
+        layer = self._extraLayers.pop(key)
+        layer.remove()
 
     async def _finishInitialization_async(self):
         if isinstance(self._plotter, RemotePlotterProxy):
@@ -231,6 +292,9 @@ class CameraObjectsView(QueuedRedrawMixin):
                     with self._plotter.allowNonblockingCalls():
                         self._plotter.reset_camera()
 
+            for layer in self._extraLayers.values():
+                layer._redraw(which='toolPositions')
+
         elif which == 'afterToolsChanged':
             # remove any tool actors, to be regenerated later
             didRemove = False
@@ -294,6 +358,8 @@ class CameraPanel(MainViewPanelWithDockWidgets):
     _mainCameraView: CameraObjectsView = attrs.field(init=False)
     _mainCameraDock: Dock = attrs.field(init=False)
 
+    _layerFactories: dict[str, tp.Callable[[CameraObjectsView], CameraViewLayer]] = attrs.field(init=False, factory=dict)
+
     finishedAsyncInit: asyncio.Event = attrs.field(init=False, factory=asyncio.Event)
 
     def __attrs_post_init__(self):
@@ -305,6 +371,28 @@ class CameraPanel(MainViewPanelWithDockWidgets):
         if self.session is None:
             return False, 'No session set'
         return True, None
+
+    @property
+    def mainCameraView(self) -> CameraObjectsView | None:
+        return self._mainCameraView if self._hasInitialized else None
+
+    def registerLayerFactory(self, key: str, factory: tp.Callable[[CameraObjectsView], CameraViewLayer]):
+        """
+        Register a factory to create an extra layer in the main camera view.
+
+        Factories are not called until the panel is first initialized (i.e. first shown), so that layers have no
+        overhead if the camera panel is never viewed. If the panel is already initialized, the layer is created
+        immediately.
+        """
+        assert key not in self._layerFactories
+        self._layerFactories[key] = factory
+        if self._hasInitialized:
+            self._mainCameraView.addLayer(factory(self._mainCameraView))
+
+    def unregisterLayerFactory(self, key: str):
+        self._layerFactories.pop(key)
+        if self._hasInitialized and key in self._mainCameraView.extraLayers:
+            self._mainCameraView.removeLayer(key)
 
     def _finishInitialization(self):
         super()._finishInitialization()
@@ -360,6 +448,9 @@ class CameraPanel(MainViewPanelWithDockWidgets):
         )
 
         # TODO: create other camera views as defined in session config
+
+        for factory in self._layerFactories.values():
+            self._mainCameraView.addLayer(factory(self._mainCameraView))
 
         dock, _ = self._createDockWidget(
             title='Tracked objects',
