@@ -22,8 +22,11 @@ from NaviNIBS.util.Asyncio import asyncCreateTask
 from NaviNIBS.util.GUI.Dock import Dock, DockArea, TContainer
 from NaviNIBS.util.GUI.ErrorDialog import raiseErrorDialog
 from NaviNIBS.util.GUI.Icons import getIcon
+from NaviNIBS.util.GUI.QCollapsibleSection import QCollapsibleSection
+from NaviNIBS.util.GUI.QMouseWheelAdjustmentGuard import preventAnnoyingScrollBehaviour
 from NaviNIBS.util.Signaler import Signal
 from NaviNIBS.Navigator.Model.Session import Session
+from NaviNIBS.Navigator.Model.MiscSettings import onTargetThresholdKeys
 from NaviNIBS.Navigator.Model.Addons import Addon, installPath as addonBaseInstallPath
 
 if TYPE_CHECKING:
@@ -62,6 +65,11 @@ class ManageSessionPanel(MainViewPanelWithDockWidgets):
     _infoWdgts: tp.Dict[str, QtWidgets.QLineEdit] = attrs.field(init=False, factory=dict)
     _themeDropdown: QtWidgets.QComboBox = attrs.field(init=False)
     _fontSizeField: QtWidgets.QSpinBox = attrs.field(init=False)
+    _onTargetSection: QCollapsibleSection = attrs.field(init=False)
+    _onTargetFields: dict[tuple[str, int | None], QtWidgets.QDoubleSpinBox] = attrs.field(init=False, factory=dict)
+    """
+    Keyed by (MiscSettings attribute key, index within tuple value or None for scalar values)
+    """
     _importSessionWindow: ImportSessionWindow | None = attrs.field(init=False, default=None)
 
     _autosaveTask: asyncio.Task = attrs.field(init=False)
@@ -204,6 +212,8 @@ class ManageSessionPanel(MainViewPanelWithDockWidgets):
         container.layout().addRow('Font size', wdgt)
         self._fontSizeField = wdgt
 
+        self._initOnTargetThresholdsSection()
+
         container = QtWidgets.QGroupBox('About')
         self._settingsContainer.layout().addWidget(container)
         container.setLayout(QtWidgets.QFormLayout())
@@ -222,6 +232,113 @@ class ManageSessionPanel(MainViewPanelWithDockWidgets):
         self._updateEnabledWdgts()
 
         self._autosaveTask = asyncCreateTask(self._autosaveOccasionally)
+
+    def _initOnTargetThresholdsSection(self):
+        section = QCollapsibleSection('On-target thresholds', innerWdgt=QtWidgets.QGroupBox(), doStartCollapsed=True)
+        self._onTargetSection = section
+        self._settingsContainer.layout().addWidget(section.outerWdgt)
+
+        layout = QtWidgets.QGridLayout()
+        section.setLayout(layout)
+
+        def addHeaderLabel(text: str, col: int, toolTip: str):
+            lbl = QtWidgets.QLabel(text)
+            lbl.setToolTip(toolTip)
+            lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            font = lbl.font()
+            font.setBold(True)
+            lbl.setFont(font)
+            layout.addWidget(lbl, 0, col)
+
+        addHeaderLabel('On when within', 1,
+                       'Coil becomes "on target" once all errors are within these thresholds\n'
+                       'for at least the specified minimum time.')
+        addHeaderLabel('Off when exceeds', 2,
+                       'Coil becomes "off target" once any error exceeds these thresholds\n'
+                       'for at least the specified minimum time.')
+
+        def makeSpinBox(key: str, index: int | None, suffix: str, minimum: float, maximum: float,
+                        decimals: int = 1, step: float = 0.1) -> QtWidgets.QDoubleSpinBox:
+            wdgt = QtWidgets.QDoubleSpinBox()
+            preventAnnoyingScrollBehaviour(wdgt)
+            wdgt.setDecimals(decimals)
+            wdgt.setRange(minimum, maximum)
+            wdgt.setSingleStep(step)
+            wdgt.setSuffix(suffix)
+            wdgt.setKeyboardTracking(False)
+            wdgt.setMinimumWidth(70)
+            wdgt.valueChanged.connect(lambda *args, key=key: self._onOnTargetFieldChanged(key))
+            self._onTargetFields[(key, index)] = wdgt
+            return wdgt
+
+        row = 1
+        for label, toolTip, onKey, offKey, suffix in (
+                ('Target error at coil', 'Horizontal distance between coil and target, at the coil',
+                 'isOnTargetWhenDistErrorUnder', 'isOffTargetWhenDistErrorExceeds', ' mm'),
+                ('Depth angle error', 'Tilt of coil depth axis relative to target depth axis',
+                 'isOnTargetWhenZAngleErrorUnder', 'isOffTargetWhenZAngleErrorExceeds', '°'),
+                ('Horiz angle error', 'Rotation of coil handle about depth axis relative to target',
+                 'isOnTargetWhenHorizAngleErrorUnder', 'isOffTargetWhenHorizAngleErrorExceeds', '°'),
+        ):
+            lbl = QtWidgets.QLabel(label)
+            lbl.setToolTip(toolTip)
+            layout.addWidget(lbl, row, 0)
+            layout.addWidget(makeSpinBox(onKey, None, suffix, 0., 180.), row, 1)
+            layout.addWidget(makeSpinBox(offKey, None, suffix, 0., 180.), row, 2)
+            row += 1
+
+        # depth offset error: on-target uses an asymmetric range, off-target uses an absolute threshold
+        lbl = QtWidgets.QLabel('Depth offset error')
+        lbl.setToolTip('Distance of coil along depth axis relative to planned position.\n'
+                       'Negative values indicate coil is closer to the head than planned.\n'
+                       'On-target range can be asymmetric (min to max); off-target threshold applies to absolute value.')
+        layout.addWidget(lbl, row, 0)
+        rangeWdgt = QtWidgets.QWidget()
+        rangeLayout = QtWidgets.QHBoxLayout(rangeWdgt)
+        rangeLayout.setContentsMargins(0, 0, 0, 0)
+        rangeLayout.addWidget(makeSpinBox('isOnTargetWhenZDistErrorBetween', 0, ' mm', -100., 0.))
+        rangeLayout.addWidget(QtWidgets.QLabel('to'))
+        rangeLayout.addWidget(makeSpinBox('isOnTargetWhenZDistErrorBetween', 1, ' mm', 0., 100.))
+        layout.addWidget(rangeWdgt, row, 1)
+        layout.addWidget(makeSpinBox('isOffTargetWhenZDistErrorExceeds', None, ' mm', 0., 100.), row, 2)
+        row += 1
+
+        lbl = QtWidgets.QLabel('Min. time')
+        lbl.setToolTip('Minimum duration a change in on/off target status must persist before being reported')
+        layout.addWidget(lbl, row, 0)
+        layout.addWidget(makeSpinBox('isOnTargetMinTime', None, ' s', 0., 60., decimals=2, step=0.05), row, 1)
+        layout.addWidget(makeSpinBox('isOffTargetMinTime', None, ' s', 0., 60., decimals=2, step=0.05), row, 2)
+        row += 1
+
+        btn = QtWidgets.QPushButton('Reset to defaults')
+        btn.clicked.connect(self._onResetOnTargetThresholdsClicked)
+        layout.addWidget(btn, row, 0, 1, 3, QtCore.Qt.AlignmentFlag.AlignRight)
+
+    def _onOnTargetFieldChanged(self, key: str):
+        if self.session is None:
+            return
+        if key == 'isOnTargetWhenZDistErrorBetween':
+            value = (self._onTargetFields[(key, 0)].value(), self._onTargetFields[(key, 1)].value())
+        else:
+            value = self._onTargetFields[(key, None)].value()
+        setattr(self.session.miscSettings, key, value)
+
+    def _onResetOnTargetThresholdsClicked(self, *args):
+        if self.session is None:
+            return
+        self.session.miscSettings.resetOnTargetThresholdsToDefaults()
+
+    def _updateOnTargetFields(self, whatChanged: tp.Optional[list[str]] = None):
+        if self.session is None:
+            return
+        for (key, index), wdgt in self._onTargetFields.items():
+            if whatChanged is not None and key not in whatChanged:
+                continue
+            value = getattr(self.session.miscSettings, key)
+            if index is not None:
+                value = value[index]
+            with QtCore.QSignalBlocker(wdgt):
+                wdgt.setValue(value)
 
     def addSaveButtonToDockTabStrip(self, dockArea: DockArea):
         # hack in a save button next to root dock area tab strip
@@ -303,7 +420,8 @@ class ManageSessionPanel(MainViewPanelWithDockWidgets):
                  self._importBtn,
                  self._closeBtn, self._addAddonBtn,
                  self._infoContainer,
-                 self._appearanceContainer]
+                 self._appearanceContainer,
+                 self._onTargetSection.innerWdgt]
         if self._tabSaveBtn is not None:
             wdgts.append(self._tabSaveBtn)
         for wdgt in wdgts:
@@ -711,6 +829,9 @@ class ManageSessionPanel(MainViewPanelWithDockWidgets):
                 self._fontSizeField.clear()
             else:
                 self._fontSizeField.setValue(fontSize)
+
+        if whatChanged is None or any(key in onTargetThresholdKeys for key in whatChanged):
+            self._updateOnTargetFields(whatChanged)
 
     def _onInfoTextEdited(self, key: str):
         text = self._infoWdgts[key].text()

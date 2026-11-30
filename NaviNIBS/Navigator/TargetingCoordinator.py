@@ -17,6 +17,7 @@ from typing import ClassVar
 
 from NaviNIBS.Devices.ToolPositionsClient import ToolPositionsClient, ToolPositionsClientBase
 from NaviNIBS.Navigator.Model.Session import Session, Tool, CoilTool, SubjectTracker, Target, Sample
+from NaviNIBS.Navigator.Model.MiscSettings import onTargetThresholdKeys
 from NaviNIBS.util.Asyncio import asyncCreateTask
 from NaviNIBS.util.CoilOrientations import PoseMetricCalculator
 from NaviNIBS.util.Signaler import Signal
@@ -57,19 +58,6 @@ class TargetingCoordinator:
     _currentPoseMetrics: PoseMetricCalculator = attrs.field(init=False, repr=False)
     _currentSamplePoseMetrics: PoseMetricCalculator = attrs.field(init=False, repr=False)
 
-    _isOnTargetWhenDistErrorUnder: float = 1  # in mm
-    _isOnTargetWhenZAngleErrorUnder: float = 2.  # in deg
-    _isOnTargetWhenHorizAngleErrorUnder: float = 4.  # in deg
-    _isOnTargetWhenZDistErrorBetween: tuple[float, float] = (-4, 2.)  # in mm
-    """
-    in mm. Uses span to allow greater error in negative region (i.e. coil closer to head than planned).
-    """
-    _isOnTargetMinTime: float = 0.5  # in sec, don't report being on target until after staying on target for at least this long
-    _isOffTargetWhenDistErrorExceeds: float = 1.5  # in mm
-    _isOffTargetWhenZAngleErrorExceeds: float = 3.  # in deg
-    _isOffTargetWhenHorizAngleErrorExceeds: float = 6.  # in deg
-    _isOffTargetWhenZDistErrorExceeds: float = 4.  # in mm
-    _isOffTargetMinTime: float = 0.1  # in sec, don't report being off target until after staying off target for at least this long
     _doMonitorOnTarget: bool = False
     _monitorOnTargetRate: float = 5.  # in Hz
     _isOnTarget: bool = attrs.field(init=False, default=False)
@@ -118,6 +106,8 @@ class TargetingCoordinator:
 
         self.sigCurrentTargetChanged.connect(self.resetIsOnTarget)
         self.sigCurrentTargetChanged.connect(lambda: self._needToCheckIfOnTarget.set())
+
+        self._session.miscSettings.sigAttribsChanged.connect(self._onSessionMiscSettingsChanged)
 
         if self._doMonitorOnTarget:
             self._startMonitoringOnTarget()
@@ -206,6 +196,11 @@ class TargetingCoordinator:
         self.sigCurrentSubjectPositionChanged.emit()
         self._needToCheckIfOnTarget.set()
 
+    def _onSessionMiscSettingsChanged(self, whatChanged: list[str] | None = None):
+        if whatChanged is None or any(key in onTargetThresholdKeys for key in whatChanged):
+            # re-evaluate on-target status with new thresholds
+            self._needToCheckIfOnTarget.set()
+
     async def _loop_monitorOnTarget(self):
         while True:
             await self._needToCheckIfOnTarget.wait()
@@ -218,27 +213,29 @@ class TargetingCoordinator:
 
         self._needToCheckIfOnTarget.clear()
 
+        settings = self._session.miscSettings
+
         if self._isOnTarget:
             # previously on target
             isStillOnTarget = True
             if isStillOnTarget:
                 depthAngleError = self._currentPoseMetrics.getDepthAngleError()
-                if np.isnan(depthAngleError) or abs(depthAngleError) > self._isOffTargetWhenZAngleErrorExceeds:
+                if np.isnan(depthAngleError) or abs(depthAngleError) > settings.isOffTargetWhenZAngleErrorExceeds:
                     isStillOnTarget = False
 
             if isStillOnTarget:
                 horizAngleError = self._currentPoseMetrics.getHorizAngleError()
-                if np.isnan(horizAngleError) or abs(horizAngleError) > self._isOffTargetWhenHorizAngleErrorExceeds:
+                if np.isnan(horizAngleError) or abs(horizAngleError) > settings.isOffTargetWhenHorizAngleErrorExceeds:
                     isStillOnTarget = False
 
             if isStillOnTarget:
                 horizDistError = self._currentPoseMetrics.getTargetErrorAtCoil()
-                if np.isnan(horizDistError) or abs(horizDistError) > self._isOffTargetWhenDistErrorExceeds:
+                if np.isnan(horizDistError) or abs(horizDistError) > settings.isOffTargetWhenDistErrorExceeds:
                     isStillOnTarget = False
 
             if isStillOnTarget:
                 depthDistError = self._currentPoseMetrics.getDepthOffsetError()
-                if np.isnan(depthDistError) or abs(depthDistError) > self._isOffTargetWhenZDistErrorExceeds:
+                if np.isnan(depthDistError) or abs(depthDistError) > settings.isOffTargetWhenZDistErrorExceeds:
                     isStillOnTarget = False
 
             if isStillOnTarget:
@@ -252,7 +249,7 @@ class TargetingCoordinator:
                     self._onTargetMaybeChangedAtTime = None
                 else:
                     currentTime = time.time()
-                    if currentTime - self._onTargetMaybeChangedAtTime > self._isOffTargetMinTime:
+                    if currentTime - self._onTargetMaybeChangedAtTime > settings.isOffTargetMinTime:
                         self._onTargetMaybeChangedAtTime = None
                         self._isOnTarget = False
                         logger.debug(f'isOnTarget: {self._isOnTarget}')
@@ -260,7 +257,7 @@ class TargetingCoordinator:
 
             elif not isStillOnTarget:
                 self._onTargetMaybeChangedAtTime = time.time()
-                if self._isOffTargetMinTime > 0:
+                if settings.isOffTargetMinTime > 0:
                     pass # don't report change yet, not sure if this is an erroneous measure
                 else:
                     self._isOnTarget = False
@@ -275,24 +272,24 @@ class TargetingCoordinator:
             isStillOffTarget = False
             if not isStillOffTarget:
                 depthAngleError = self._currentPoseMetrics.getDepthAngleError()
-                if np.isnan(depthAngleError) or abs(depthAngleError) > self._isOnTargetWhenZAngleErrorUnder:
+                if np.isnan(depthAngleError) or abs(depthAngleError) > settings.isOnTargetWhenZAngleErrorUnder:
                     isStillOffTarget = True
 
             if not isStillOffTarget:
                 horizAngleError = self._currentPoseMetrics.getHorizAngleError()
-                if np.isnan(horizAngleError) or abs(horizAngleError) > self._isOnTargetWhenHorizAngleErrorUnder:
+                if np.isnan(horizAngleError) or abs(horizAngleError) > settings.isOnTargetWhenHorizAngleErrorUnder:
                     isStillOffTarget = True
 
             if not isStillOffTarget:
                 horizDistError = self._currentPoseMetrics.getTargetErrorAtCoil()
-                if np.isnan(horizDistError) or abs(horizDistError) > self._isOnTargetWhenDistErrorUnder:
+                if np.isnan(horizDistError) or abs(horizDistError) > settings.isOnTargetWhenDistErrorUnder:
                     isStillOffTarget = True
 
             if not isStillOffTarget:
                 depthDistError = self._currentPoseMetrics.getDepthOffsetError()
                 if (np.isnan(depthDistError) or
-                        self._isOnTargetWhenZDistErrorBetween[0] > depthDistError or
-                        depthDistError > self._isOnTargetWhenZDistErrorBetween[1]):
+                        settings.isOnTargetWhenZDistErrorBetween[0] > depthDistError or
+                        depthDistError > settings.isOnTargetWhenZDistErrorBetween[1]):
 
                     isStillOffTarget = True
 
@@ -307,7 +304,7 @@ class TargetingCoordinator:
                     self._onTargetMaybeChangedAtTime = None
                 else:
                     currentTime = time.time()
-                    if currentTime - self._onTargetMaybeChangedAtTime > self._isOnTargetMinTime:
+                    if currentTime - self._onTargetMaybeChangedAtTime > settings.isOnTargetMinTime:
                         self._onTargetMaybeChangedAtTime = None
                         self._isOnTarget = True
                         logger.debug(f'isOnTarget: {self._isOnTarget}')
@@ -315,7 +312,7 @@ class TargetingCoordinator:
 
             elif not isStillOffTarget:
                 self._onTargetMaybeChangedAtTime = time.time()
-                if self._isOnTargetMinTime > 0:
+                if settings.isOnTargetMinTime > 0:
                     pass  # don't report change yet, wait to be stable on target
                 else:
                     self._isOnTarget = True
