@@ -307,9 +307,16 @@ class SubjectRegistrationPanel(MainViewPanel):
     To convert head points into new tracker space, can we assume that previous tracker to MRI
     transform was "correct", and go through that?
 
-    TODO: maybe use fiducial history or add a "last edited" timestamp to fiducial fields and
-    head points to not be responsible for tracking this sequencing here.
+    Current approach: when aligning to fiducials, if new fiducial samples were acquired since the last
+    registration (see `SubjectRegistration.timeOfFirstNewFiducialSampleSinceLastRegistration`), the head points
+    sampled before those new fiducial samples are candidates for conversion into the new tracker space.
+    However, resampling fiducials does not necessarily mean the tracker moved (e.g. a fiducial may just have been
+    resampled more accurately). So if the candidate head points were sampled recently (within
+    `_headPtRecentThreshold`), the user is asked whether the tracker moved. Otherwise, it is assumed that the
+    tracker moved and the head points are converted.
     """
+    _headPtRecentThreshold: tp.ClassVar[timedelta] = timedelta(minutes=20)
+
     _key: str = 'Register'
     _icon: QtGui.QIcon = attrs.field(init=False, factory=lambda: getIcon('mdi6.head-snowflake'))
     _surfKey: str = 'skinDisplaySurf'
@@ -818,74 +825,75 @@ class SubjectRegistrationPanel(MainViewPanel):
             plannedPts_mriSpace,
             weights=alignmentWeights)
 
-        if len(subReg.sampledHeadPoints) > 0:
-            # TODO: handle updating coordinate system of sampled head points if needed
-            # did tracker move since last alignment?
-            # if sampled fiducials were updated since trackerToMRITransf last updated,
-            # then we should assume that the tracker moved and we need to update head points
+        if len(subReg.sampledHeadPoints) > 0 and subReg.trackerToMRITransf is not None:
+            # Head points are stored in tracker space. If the tracker moved relative to the head since the head
+            # points were sampled, they need to be converted into the new tracker space (assuming the previous
+            # registration was correct). A new fiducial sample since the last registration is a hint that the
+            # tracker may have moved, but fiducials may also just have been resampled (e.g. to correct a poor
+            # sample) without the tracker moving.
+            cutoffTime = subReg.timeOfFirstNewFiducialSampleSinceLastRegistration()
 
-            timeOfLastSampledFiducialChange = None
-            # (assumes history is in chronological order, with most recent last)
-
-            historyTimes = list(subReg.fiducialsHistory.keys())
-            historyDatetimes = [subReg.getDatetimeFromTimestamp(t) for t in historyTimes]
-
-            if len(subReg.fiducialsHistory) > 0:
-                assert subReg.fiducialsHistory[historyTimes[-1]] == subReg.fiducials, \
-                    'last item in history does not match current state'
-
-            for iHist in range(len(historyTimes) - 2, -1, -1):
-                timeDiff = historyDatetimes[iHist + 1] - historyDatetimes[iHist]
-                assert timeDiff > timedelta(0), 'fiducial history times are not in chronological order'
-
-                fids_i = subReg.fiducialsHistory[historyTimes[iHist]].sampledFiducials
-                fids_j = subReg.fiducialsHistory[historyTimes[iHist + 1]].sampledFiducials
-
-                fidKeys_i = set(fids_i.keys())
-                for fidKey_j, fidCoord_j in fids_j.items():
-                    if fidKey_j not in fids_i:
-                        # new fiducial
-                        timeOfLastSampledFiducialChange = historyDatetimes[iHist + 1]
-                        break
-                    else:
-                        fidKeys_i.remove(fidKey_j)
-                        if not array_equalish(fidCoord_j, fids_i[fidKey_j]):
-                            # fiducial changed
-                            timeOfLastSampledFiducialChange = historyDatetimes[iHist + 1]
-                            break
-
-                if timeOfLastSampledFiducialChange is None:
-                    if len(fidKeys_i) > 0:
-                        # previously-sampled fiducial is now removed
-                        timeOfLastSampledFiducialChange = historyDatetimes[iHist + 1]
-                        break
-
-                if timeOfLastSampledFiducialChange is not None:
-                    break
-
-            if len(subReg.trackerToMRITransfHistory) > 0:
-                timeOfLastTrackerToMRITransfChange = subReg.getDatetimeFromTimestamp(list(subReg.trackerToMRITransfHistory.keys())[-1])
-            else:
-                timeOfLastTrackerToMRITransfChange = None
-
-            if timeOfLastSampledFiducialChange is None:
-                trackerMoved = False
-            elif timeOfLastTrackerToMRITransfChange is None:
-                trackerMoved = True
-            elif timeOfLastTrackerToMRITransfChange > timeOfLastSampledFiducialChange:
-                trackerMoved = False
-            else:
-                trackerMoved = True
-
-            if trackerMoved:
-
+            if cutoffTime is not None:
                 headPtsTransf = concatenateTransforms([subReg.trackerToMRITransf, invertTransform(newTrackerToMRITransf)])
 
-                logger.info(f'Applying transform to align previously sampled head points to new tracker position: {headPtsTransf}')
+                if array_equalish(headPtsTransf, np.eye(4)):
+                    logger.debug('Registration did not change meaningfully, not updating head points')
+                else:
+                    timesSampled = subReg.sampledHeadPoints.timesSampled
+                    # only head points sampled before the new fiducial samples could be relative to an old tracker position
+                    candidateIndices = [i for i, t in enumerate(timesSampled) if t is None or t < cutoffTime]
 
-                subReg.sampledHeadPoints.replace(applyTransform(headPtsTransf, np.asarray(subReg.sampledHeadPoints)))
+                    if len(candidateIndices) > 0:
+                        knownTimes = [timesSampled[i] for i in candidateIndices if timesSampled[i] is not None]
+                        newestTime = max(knownTimes) if len(knownTimes) > 0 else None
+                        if newestTime is not None and datetime.today() - newestTime < self._headPtRecentThreshold:
+                            response = self._askWhetherTrackerMoved(numHeadPts=len(candidateIndices),
+                                                                    newestHeadPtTime=newestTime)
+                            if response is None:
+                                logger.info('Alignment to fiducials cancelled by user')
+                                return
+                            doTransformHeadPts = response
+                        else:
+                            logger.info(f'Head points were sampled more than {self._headPtRecentThreshold} ago '
+                                        f'(or have unknown sample times), assuming tracker moved since then')
+                            doTransformHeadPts = True
+
+                        if doTransformHeadPts:
+                            logger.info(f'Applying transform to align {len(candidateIndices)} previously sampled '
+                                        f'head points to new tracker position: {headPtsTransf}')
+                            subReg.sampledHeadPoints.transform(headPtsTransf, indices=candidateIndices)
+                        else:
+                            logger.info('Not transforming previously sampled head points')
 
         subReg.trackerToMRITransf = newTrackerToMRITransf
+
+    def _askWhetherTrackerMoved(self, numHeadPts: int, newestHeadPtTime: datetime) -> bool | None:
+        """
+        Ask user whether the head tracker moved relative to the head since head points were sampled.
+
+        Returns True if tracker moved (head points should be transformed), False if not (head points should be
+        left unchanged), or None to cancel alignment.
+
+        Note: tests may monkeypatch this to avoid blocking on a modal dialog.
+        """
+        minutesAgo = (datetime.today() - newestHeadPtTime).total_seconds() / 60
+        result = QtWidgets.QMessageBox.question(
+            self._wdgt,
+            'Did head tracker move?',
+            f'Fiducials were resampled after {numHeadPts} head point{"s were" if numHeadPts != 1 else " was"} '
+            f'sampled (most recently {minutesAgo:.0f} min ago).\n\n'
+            f'Did the head tracker move relative to the head since then?\n\n'
+            f'Yes: transform head points to follow the new tracker position.\n'
+            f'No: keep head points unchanged relative to the tracker.',
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if result == QtWidgets.QMessageBox.StandardButton.Yes:
+            return True
+        elif result == QtWidgets.QMessageBox.StandardButton.No:
+            return False
+        else:
+            return None
 
     def _onSampleHeadPtsBtnClicked(self):
 

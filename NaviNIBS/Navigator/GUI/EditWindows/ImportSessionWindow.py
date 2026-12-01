@@ -5,6 +5,7 @@ import os.path
 
 import attrs
 import logging
+import numpy as np
 from qtpy import QtWidgets, QtGui, QtCore
 import typing as tp
 
@@ -589,7 +590,10 @@ class ImportSessionWindow:
 
             subitem = item.childByLabel('Sampled head points')
             if subitem is not None and subitem.checked == QtCore.Qt.CheckState.Checked:
-                self.session.subjectRegistration.sampledHeadPoints.replace(self.otherSession.subjectRegistration.sampledHeadPoints.asNDArray())
+                otherHeadPts = self.otherSession.subjectRegistration.sampledHeadPoints
+                self.session.subjectRegistration.sampledHeadPoints.replace(
+                    np.asarray(otherHeadPts.asNDArray()).reshape(-1, 3),
+                    timesSampled=otherHeadPts.timesSampledAsList())
                 self.session.subjectRegistration.sampledHeadPoints.alignmentWeights = self.otherSession.subjectRegistration.sampledHeadPoints.alignmentWeights
 
             subitem = item.childByLabel('Tracker to MRI transf')

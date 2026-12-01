@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta
 import logging
 import numpy as np
 import os
@@ -7,6 +8,8 @@ import pytest
 import shutil
 
 from NaviNIBS.Navigator.GUI.NavigatorGUI import NavigatorGUI
+from NaviNIBS.Navigator.GUI.ViewPanels.SubjectRegistrationPanel import SubjectRegistrationPanel
+from NaviNIBS.Navigator.Model.SubjectRegistration import Fiducial
 from NaviNIBS.util.Transforms import applyTransform, invertTransform, composeTransform, concatenateTransforms
 from NaviNIBS.util.numpy import array_equalish
 from tests.test_NavigatorGUI import utils
@@ -280,8 +283,17 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
                                    workingDir: str,
                                    screenshotsDataSourcePath: str,
                                    trackerToMRITransf: np.ndarray,
-                                   headPoints_trackerSpace: np.ndarray):
+                                   headPoints_trackerSpace: np.ndarray,
+                                   monkeypatch: pytest.MonkeyPatch):
     navigatorGUI = navigatorGUIWithoutSession
+
+    # Head points are sampled recently in this test, so re-aligning after resampling fiducials will ask whether
+    # the tracker moved. Answer yes for this test (other responses are tested in test_headPointTrackerMoveHandling).
+    askCalls = []
+    def fakeAskWhetherTrackerMoved(self, numHeadPts, newestHeadPtTime):
+        askCalls.append(numHeadPts)
+        return True
+    monkeypatch.setattr(SubjectRegistrationPanel, '_askWhetherTrackerMoved', fakeAskWhetherTrackerMoved)
 
     sessionPath = utils.copySessionFolder(workingDir, 'InitialFiducialRegistration', 'HeadPointRefinement')
 
@@ -366,6 +378,7 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
     # unrefining should not have changed head points themselves
     postMoveHeadPoints = navigatorGUI.session.subjectRegistration.sampledHeadPoints.asList()
     assert array_equalish(np.asarray(preMoveHeadPoints), np.asarray(postMoveHeadPoints))
+    assert len(askCalls) == 0, 'Should not ask about tracker movement when fiducials were not resampled'
 
     await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
                                             sessionPath=sessionPath,
@@ -426,6 +439,7 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
 
     postMoveHeadPoints = navigatorGUI.session.subjectRegistration.sampledHeadPoints.asList()
 
+    assert len(askCalls) == 1, 'Should ask about tracker movement when recently sampled head points may be affected'
     assert not array_equalish(np.asarray(preMoveHeadPoints), np.asarray(postMoveHeadPoints))
 
     await asyncio.sleep(1.)
@@ -434,6 +448,123 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
                                             sessionPath=sessionPath,
                                             screenshotName='HeadRegistration_RefinedThenRegistered',
                                             screenshotsDataSourcePath=screenshotsDataSourcePath)
+
+
+@pytest.mark.asyncio
+@pytest.mark.order(after='test_headPointRefinement')
+async def test_headPointTrackerMoveHandling(navigatorGUIWithoutSession: NavigatorGUI,
+                                            workingDir: str,
+                                            monkeypatch: pytest.MonkeyPatch):
+    """
+    Check handling of previously sampled head points (in tracker space) when re-aligning to fiducials,
+    under various conditions that may or may not indicate that the head tracker moved.
+    """
+    navigatorGUI = navigatorGUIWithoutSession
+
+    sessionPath = utils.copySessionFolder(workingDir, 'HeadPointRefinement', 'HeadPointTrackerMove')
+
+    navigatorGUI.manageSessionPanel.loadSession(sesFilepath=sessionPath)
+    await asyncio.sleep(1.)
+    navigatorGUI._activateView(navigatorGUI.subjectRegistrationPanel.key)
+    await navigatorGUI.subjectRegistrationPanel.finishedAsyncInitializationEvent.wait()
+    await asyncio.sleep(1.)
+
+    panel = navigatorGUI.subjectRegistrationPanel
+    reg = navigatorGUI.session.subjectRegistration
+    headPts = reg.sampledHeadPoints
+    assert len(headPts) > 2
+
+    askResponse = None
+    askCalls = []
+
+    def fakeAskWhetherTrackerMoved(self, numHeadPts, newestHeadPtTime):
+        askCalls.append(numHeadPts)
+        if askResponse == 'raise':
+            raise AssertionError('Should not have asked whether tracker moved')
+        return askResponse
+
+    monkeypatch.setattr(SubjectRegistrationPanel, '_askWhetherTrackerMoved', fakeAskWhetherTrackerMoved)
+
+    def getHeadPts() -> np.ndarray:
+        return np.asarray(headPts.asList())
+
+    def setHeadPtTimes(times: list[datetime]):
+        headPts.replace(getHeadPts(), timesSampled=times)
+
+    async def align():
+        panel._alignToFiducialsBtn.click()
+        await asyncio.sleep(0.5)
+
+    async def resampleFiducial(fidKey: str, offset: np.ndarray):
+        await asyncio.sleep(0.05)  # make sure history timestamps are distinct
+        reg.fiducials[fidKey].sampledCoord = reg.fiducials[fidKey].sampledCoord + offset
+        await asyncio.sleep(0.05)
+
+    recentTime = datetime.today() - timedelta(minutes=1)
+    oldTime = datetime.today() - timedelta(minutes=20)
+
+    # start from a fresh fiducial alignment
+    askResponse = 'raise'
+    await align()
+    setHeadPtTimes([recentTime] * len(headPts))
+
+    # adding / removing a planned-only fiducial should not affect head points, and should not prompt
+    origPts = getHeadPts()
+    reg.fiducials.addItem(Fiducial(key='ExtraPlanned', plannedCoord=np.asarray([0., 0., 100.])))
+    await asyncio.sleep(0.05)
+    await align()
+    reg.fiducials.deleteItem('ExtraPlanned')
+    await asyncio.sleep(0.05)
+    await align()
+    assert len(askCalls) == 0
+    assert array_equalish(getHeadPts(), origPts)
+
+    # resampling with recently sampled head points should prompt; cancelling should abort alignment
+    await resampleFiducial('RPA', np.asarray([0., 0., 5.]))
+    origTransf = reg.trackerToMRITransf.copy()
+    askResponse = None
+    await align()
+    assert len(askCalls) == 1
+    assert array_equalish(reg.trackerToMRITransf, origTransf)
+    assert array_equalish(getHeadPts(), origPts)
+
+    # answering "no" should keep head points unchanged in tracker space, but still update registration
+    askResponse = False
+    await align()
+    assert len(askCalls) == 2
+    assert not array_equalish(reg.trackerToMRITransf, origTransf)
+    assert array_equalish(getHeadPts(), origPts)
+
+    # answering "yes" should transform head points to new tracker space
+    await resampleFiducial('RPA', np.asarray([0., 0., 5.]))
+    origTransf = reg.trackerToMRITransf.copy()
+    askResponse = True
+    await align()
+    assert len(askCalls) == 3
+    expectedPts = applyTransform([origTransf, invertTransform(reg.trackerToMRITransf)], origPts)
+    assert array_equalish(getHeadPts(), expectedPts)
+
+    # old head points should be transformed automatically without asking.
+    # Head points sampled after the new fiducial samples should not be transformed.
+    numOld = len(headPts) // 2
+    setHeadPtTimes([oldTime] * len(headPts))
+    origPts = getHeadPts()
+    await resampleFiducial('LPA', np.asarray([0., 0., 5.]))
+    newTimes = [oldTime] * numOld + [datetime.today()] * (len(headPts) - numOld)
+    setHeadPtTimes(newTimes)
+    origTransf = reg.trackerToMRITransf.copy()
+    askResponse = 'raise'
+    await align()
+    assert len(askCalls) == 3
+    expectedPts = origPts.copy()
+    expectedPts[:numOld] = applyTransform([origTransf, invertTransform(reg.trackerToMRITransf)], origPts[:numOld])
+    assert array_equalish(getHeadPts(), expectedPts)
+
+    # head point sample times should be preserved through transformation and save/load
+    assert all(abs(t - newT) < timedelta(milliseconds=1) for t, newT in zip(headPts.timesSampled, newTimes, strict=True))
+    navigatorGUI.manageSessionPanel._onSaveSessionBtnClicked(checked=False)
+    ses = utils.assertSavedSessionIsValid(sessionPath)
+    assert ses.subjectRegistration.sampledHeadPoints.timesSampledAsList() == headPts.timesSampledAsList()
 
 
 @pytest.mark.asyncio

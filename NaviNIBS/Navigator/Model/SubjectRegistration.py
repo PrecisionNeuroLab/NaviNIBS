@@ -17,6 +17,7 @@ from typing import ClassVar
 
 from NaviNIBS.util.attrs import attrsAsDict
 from NaviNIBS.util.Signaler import Signal
+from NaviNIBS.util.Transforms import applyTransform
 from NaviNIBS.util.numpy import array_equalish, attrsWithNumpyAsDict, attrsWithNumpyFromDict, attrsOptionalNDArrayField
 
 from NaviNIBS.Navigator.Model.GenericCollection import GenericCollection, GenericCollectionDictItem
@@ -31,6 +32,18 @@ FiducialCoord = np.ndarray
 FiducialSet = tp.Dict[str, tp.Optional[FiducialCoord]]
 Transform = np.ndarray
 HeadPoint = np.ndarray
+
+_timestampFormat = '%y%m%d%H%M%S.%f'
+
+
+def _getTimestampStr(dt: datetime | None = None) -> str:
+    if dt is None:
+        dt = datetime.today()
+    return dt.strftime(_timestampFormat)
+
+
+def _getDatetimeFromTimestamp(ts: str) -> datetime:
+    return datetime.strptime(ts, _timestampFormat)
 
 
 @attrs.define
@@ -316,8 +329,21 @@ class HeadPoints:
     This signal includes keys of attributes (besides main headPoints list) that changed.
     """
 
+    _timesSampled: list[str | None] = attrs.field(factory=list)
+    """
+    Timestamp string of when each head point was sampled, in format '%y%m%d%H%M%S.%f'. Parallel to `_headPoints`.
+    Entries may be None (e.g. for points loaded from older sessions that did not record sample times).
+    """
+
     def __attrs_post_init__(self):
-        pass
+        # pad / validate parallel list of sample times
+        if len(self._timesSampled) < len(self._headPoints):
+            self._timesSampled.extend([None] * (len(self._headPoints) - len(self._timesSampled)))
+        assert len(self._timesSampled) == len(self._headPoints)
+
+    @property
+    def timesSampled(self) -> list[datetime | None]:
+        return [None if t is None else _getDatetimeFromTimestamp(t) for t in self._timesSampled]
 
     @property
     def alignmentWeights(self):
@@ -334,46 +360,91 @@ class HeadPoints:
         self._alignmentWeights = newWeights
         self.sigAttribsChanged.emit(['alignmentWeights'])
 
-    def append(self, point: HeadPoint):
+    @staticmethod
+    def _convertTimesSampled(timesSampled: tp.Sequence[str | datetime | None] | None, numPoints: int) -> list[str | None]:
+        if timesSampled is None:
+            now = _getTimestampStr()
+            return [now] * numPoints
+        assert len(timesSampled) == numPoints
+        return [_getTimestampStr(t) if isinstance(t, datetime) else t for t in timesSampled]
+
+    def append(self, point: HeadPoint, timeSampled: str | datetime | None = None):
+        """
+        If timeSampled is not specified, current time will be used.
+        """
         index = len(self)
         self.sigHeadpointsAboutToChange.emit([index])
         self._headPoints.append(point)
+        self._timesSampled.extend(self._convertTimesSampled(None if timeSampled is None else [timeSampled], 1))
         self.sigHeadpointsChanged.emit([index])
 
-    def extend(self, points: np.ndarray):
-        assert points.shape[1] == 3
-        indices = len(self) + np.arange(points.shape[0])
+    def extend(self, points: np.ndarray, timesSampled: tp.Sequence[str | datetime | None] | None = None):
+        """
+        If timesSampled is not specified, current time will be used for all new points.
+        """
+        points = np.asarray(points)
+        if points.size == 0:
+            return
+        assert points.ndim == 2 and points.shape[1] == 3
+        timesSampled = self._convertTimesSampled(timesSampled, points.shape[0])
+        indices = list(range(len(self), len(self) + points.shape[0]))
         self.sigHeadpointsAboutToChange.emit(indices)
         self._headPoints.extend(points)
+        self._timesSampled.extend(timesSampled)
         self.sigHeadpointsChanged.emit(indices)
 
     def remove(self, indexOrIndices: int | list[int]):
         if isinstance(indexOrIndices, int):
             indexOrIndices = [indexOrIndices]
 
+        if len(indexOrIndices) == 0:
+            return
+
         indexOrIndices = sorted(indexOrIndices)
 
-        changedIndices = list(range(indexOrIndices[0], len(self)));
+        changedIndices = list(range(indexOrIndices[0], len(self)))
         self.sigHeadpointsAboutToChange.emit(changedIndices)
         for index in reversed(indexOrIndices):
             del self._headPoints[index]
+            del self._timesSampled[index]
         self.sigHeadpointsChanged.emit(changedIndices)
 
-    def replace(self, points: np.ndarray):
+    def replace(self, points: np.ndarray, timesSampled: tp.Sequence[str | datetime | None] | None = None):
         """
         Clear all previous points, set to new points.
+
+        If timesSampled is not specified, current time will be used for all new points.
         """
         indices = list(range(0, max(len(points), len(self))))
         self.sigHeadpointsAboutToChange.emit(indices)
         self._headPoints.clear()
+        self._timesSampled.clear()
         with self.sigHeadpointsAboutToChange.blocked(), self.sigHeadpointsChanged.blocked():
-            self.extend(points)
+            self.extend(points, timesSampled=timesSampled)
+        self.sigHeadpointsChanged.emit(indices)
+
+    def transform(self, transf: np.ndarray, indices: tp.Sequence[int] | None = None):
+        """
+        Apply a 4x4 transform to the specified points (or all points if indices is None) in place,
+        preserving their sample times.
+        """
+        if indices is None:
+            indices = list(range(len(self)))
+        else:
+            indices = sorted(indices)
+        if len(indices) == 0:
+            return
+        newPts = applyTransform(transf, np.vstack([self._headPoints[i] for i in indices]))
+        self.sigHeadpointsAboutToChange.emit(indices)
+        for i, newPt in zip(indices, newPts):
+            self._headPoints[i] = newPt
         self.sigHeadpointsChanged.emit(indices)
 
     def clear(self):
         indices = list(range(0, len(self)))
         self.sigHeadpointsAboutToChange.emit(indices)
         self._headPoints.clear()
+        self._timesSampled.clear()
         self.sigHeadpointsChanged.emit(indices)
 
     def __len__(self):
@@ -391,9 +462,13 @@ class HeadPoints:
     def asList(self):
         return [headPt.tolist() for headPt in self._headPoints]
 
+    def timesSampledAsList(self) -> list[str | None]:
+        return list(self._timesSampled)
+
     @classmethod
-    def fromList(cls, l: list[tuple[float, float, float]]):
-        return cls(headPoints=[np.asarray(headPt) for headPt in l])
+    def fromList(cls, l: list[tuple[float, float, float]], timesSampled: list[str | None] | None = None):
+        return cls(headPoints=[np.asarray(headPt) for headPt in l],
+                   timesSampled=[] if timesSampled is None else list(timesSampled))
 
 
 @attrs.define()
@@ -504,6 +579,61 @@ class SubjectRegistration:
     def isRegistered(self):
         return self.trackerToMRITransf is not None
 
+    def timeOfFirstNewFiducialSampleSinceLastRegistration(self) -> datetime | None:
+        """
+        Find the time at which a new physical fiducial sample was first acquired after the most recent
+        change to trackerToMRITransf, or None if no new samples have been acquired since then (or if there
+        is no registration).
+
+        Only the appearance of new sampled coordinates counts as a change. Adding / removing / renaming
+        fiducials without samples, renaming sampled fiducials, moving samples between fiducials, or clearing
+        samples do not count, since these do not indicate that the head tracker may have moved.
+
+        This is used to determine whether previously sampled head points (in tracker space) may need to be
+        updated to account for movement of the head tracker relative to the head. Head points sampled before
+        the returned time would have been sampled relative to the tracker's previous position.
+        """
+        if len(self._trackerToMRITransfHistory) == 0:
+            return None
+
+        timeOfLastRegistration = self.timeOfLastRegistration
+
+        historyTimes = list(self._fiducialsHistory.keys())
+        historyDatetimes = [self.getDatetimeFromTimestamp(t) for t in historyTimes]
+
+        def getSampledRows(fids: Fiducials) -> list[np.ndarray]:
+            rows = []
+            for coords in fids.allSampledFiducials.values():
+                if coords is None:
+                    continue
+                rows.extend(np.atleast_2d(coords))
+            for fid in fids.values():
+                # Also include any explicitly-set sampledCoord. Note: the `sampledCoord` setter (used for single
+                # samples) does not clear previous `sampledCoords`, so an explicit `_sampledCoord` may be a new
+                # sample not reflected in `sampledCoords`. (Don't use the `sampledCoord` property here, since
+                # its default mean aggregate would change when removing one of multiple samples.)
+                if fid._sampledCoord is not None:
+                    rows.append(np.asarray(fid._sampledCoord))
+            return rows
+
+        # compare against all samples seen in any earlier history entry, so that e.g. clearing and then
+        # re-importing an identical sample is not treated as a new sample
+        seenRows: list[np.ndarray] | None = None
+        for histTime, histDatetime in zip(historyTimes, historyDatetimes):
+            rows = getSampledRows(self._fiducialsHistory[histTime])
+            if histDatetime > timeOfLastRegistration and seenRows is not None:
+                for row in rows:
+                    if not any(array_equalish(row, seenRow) for seenRow in seenRows):
+                        # new sample
+                        return histDatetime
+            if seenRows is None:
+                seenRows = []
+            for row in rows:
+                if not any(array_equalish(row, seenRow) for seenRow in seenRows):
+                    seenRows.append(row)
+
+        return None
+
     @property
     def approxHeadCenter(self) -> tp.Optional[np.ndarray]:
         lpa = self.fiducials.get('LPA', None)
@@ -528,6 +658,10 @@ class SubjectRegistration:
         for key in ('fiducials', 'fiducialsHistory', 'sampledHeadPoints'):
             if len(d[key]) == 0:
                 del d[key]  # don't include in output if it's empty anyways
+
+        headPtTimes = self._sampledHeadPoints.timesSampledAsList()
+        if any(t is not None for t in headPtTimes):
+            d['sampledHeadPointTimes'] = headPtTimes
 
         if self._sampledHeadPoints.alignmentWeights is not None:
             d['headPointAlignmentWeights'] = self._sampledHeadPoints.alignmentWeights.tolist()
@@ -563,10 +697,13 @@ class SubjectRegistration:
             d['fiducialsHistory'] = {entry['time']: Fiducials.fromList(entry['fiducials'])
                                      for entry in d['fiducialsHistory']}
 
+        headPtTimes = d.pop('sampledHeadPointTimes', None)
         if 'sampledHeadPoints' in d:
-            d['sampledHeadPoints'] = HeadPoints.fromList(d['sampledHeadPoints'])
+            d['sampledHeadPoints'] = HeadPoints.fromList(d['sampledHeadPoints'], timesSampled=headPtTimes)
 
         if 'headPointAlignmentWeights' in d:
+            if 'sampledHeadPoints' not in d:
+                d['sampledHeadPoints'] = HeadPoints()
             d['sampledHeadPoints'].alignmentWeights = np.asarray(d.pop('headPointAlignmentWeights'))
 
         if 'trackerToMRITransf' in d:
