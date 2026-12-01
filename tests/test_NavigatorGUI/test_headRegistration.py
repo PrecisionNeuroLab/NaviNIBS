@@ -5,6 +5,7 @@ import numpy as np
 import os
 import pyperclip
 import pytest
+from qtpy import QtCore
 import shutil
 
 from NaviNIBS.Navigator.GUI.NavigatorGUI import NavigatorGUI
@@ -20,6 +21,14 @@ from tests.test_NavigatorGUI.utils import (
     screenshotsDataSourcePath)
 
 logger = logging.getLogger(__name__)
+
+
+def _disableHeadPtsDensityOverlay(navigatorGUI: NavigatorGUI):
+    """
+    Head point density overlay defaults to auto mode, in which visibility depends on the real mouse cursor position
+    and on timing since last sample, so disable it to keep screenshots deterministic.
+    """
+    navigatorGUI.subjectRegistrationPanel._showHeadPtsDensityCheckbox.setCheckState(QtCore.Qt.CheckState.Unchecked)
 
 
 @pytest.fixture
@@ -128,6 +137,7 @@ async def test_initialFiducialRegistration(navigatorGUIWithoutSession: Navigator
 
     # give time for initialization
     await navigatorGUI.subjectRegistrationPanel.finishedAsyncInitializationEvent.wait()
+    _disableHeadPtsDensityOverlay(navigatorGUI)
     await asyncio.sleep(1.)
 
     assert navigatorGUI.activeViewKey == navigatorGUI.subjectRegistrationPanel.key
@@ -239,9 +249,22 @@ async def test_acquireHeadPoints(navigatorGUIWithoutSession: NavigatorGUI,
 
     # give time for initialization
     await navigatorGUI.subjectRegistrationPanel.finishedAsyncInitializationEvent.wait()
+    assert navigatorGUI.subjectRegistrationPanel._showHeadPtsDensityCheckbox.checkState() \
+           == QtCore.Qt.CheckState.PartiallyChecked, 'Density overlay should default to auto'
+    _disableHeadPtsDensityOverlay(navigatorGUI)
     await asyncio.sleep(1.)
 
     assert navigatorGUI.activeViewKey == navigatorGUI.subjectRegistrationPanel.key
+
+    # in auto mode, mouseover before any head points are sampled should not trigger density overlay
+    panel = navigatorGUI.subjectRegistrationPanel
+    assert len(navigatorGUI.session.subjectRegistration.sampledHeadPoints) == 0
+    panel._showHeadPtsDensityCheckbox.setCheckState(QtCore.Qt.CheckState.PartiallyChecked)
+    panel._onHeadPtsBoxHoverChanged(True)
+    assert not panel._getHeadPtsDensityAutoState()[0]
+    panel._onHeadPtsBoxHoverChanged(False)
+    assert panel._headPtsBoxLastHoverTime is None, 'Hover before any head points were sampled should not be remembered'
+    _disableHeadPtsDensityOverlay(navigatorGUI)
 
     offset_MRISpace = np.asarray([0., 0., 5.])  # add an offset to simulate fiducials having been slightly off, will be refined by head points
     transf_MRI1ToMRI2 = composeTransform(np.eye(3), offset_MRISpace)
@@ -270,6 +293,102 @@ async def test_acquireHeadPoints(navigatorGUIWithoutSession: NavigatorGUI,
                                             sessionPath=sessionPath,
                                             screenshotName='HeadRegistration_HeadPointAcquisition',
                                             screenshotsDataSourcePath=screenshotsDataSourcePath)
+
+    # show head point density overlay (forced on)
+    panel = navigatorGUI.subjectRegistrationPanel
+    densityCheckbox = panel._showHeadPtsDensityCheckbox
+    assert densityCheckbox.checkState() == QtCore.Qt.CheckState.Unchecked
+    assert not panel._headPtsDensitySigmaField.isEnabled()
+    densityCheckbox.setCheckState(QtCore.Qt.CheckState.Checked)
+    await asyncio.sleep(1.)
+    assert panel._headPtsDensitySigmaField.isEnabled()
+    assert not panel._headPtsDensityAutoTimeoutField.isEnabled()
+    assert 'headPtsDensity' in panel._actors
+    assert panel._headPtsDensityIsShown
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='HeadRegistration_HeadPointDensity',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath)
+
+    # changing overlay strength re-creates actor with new colormap; should still be shown
+    origStrength = panel._headPtsDensityStrengthField.value()
+    origActor = panel._actors['headPtsDensity']
+    panel._headPtsDensityStrengthField.setValue(100)
+    await asyncio.sleep(1.)
+    assert panel._actors['headPtsDensity'] is not origActor
+    assert panel._headPtsDensityIsShown
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='HeadRegistration_HeadPointDensity_FullStrength',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath)
+    panel._headPtsDensityStrengthField.setValue(origStrength)
+    await asyncio.sleep(0.5)
+
+    # skewing color start re-creates actor with new colormap; should still be shown
+    origActor = panel._actors['headPtsDensity']
+    origColorStart = panel._headPtsDensityColorStartField.value()
+    panel._headPtsDensityColorStartField.setValue(50)
+    await asyncio.sleep(1.)
+    assert panel._actors['headPtsDensity'] is not origActor
+    assert panel._headPtsDensityIsShown
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='HeadRegistration_HeadPointDensity_ColorStart50',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath)
+    panel._headPtsDensityColorStartField.setValue(origColorStart)
+    await asyncio.sleep(0.5)
+
+    # changing overlay color re-creates actor with new colormap; reset button restores default
+    origActor = panel._actors['headPtsDensity']
+    assert not panel._headPtsDensityColorResetBtn.isVisibleTo(panel._headPtsDensityColorResetBtn.parentWidget())
+    panel._setHeadPtsDensityColor('#8e5cc4')
+    await asyncio.sleep(1.)
+    assert panel._actors['headPtsDensity'] is not origActor
+    assert panel._headPtsDensityIsShown
+    assert panel._headPtsDensityColorResetBtn.isVisibleTo(panel._headPtsDensityColorResetBtn.parentWidget())
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='HeadRegistration_HeadPointDensity_Violet',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath)
+    panel._headPtsDensityColorResetBtn.click()
+    await asyncio.sleep(0.5)
+    assert panel._headPtsDensityColor == panel._headPtsDensityDefaultColor
+    assert not panel._headPtsDensityColorResetBtn.isVisibleTo(panel._headPtsDensityColorResetBtn.parentWidget())
+
+    # auto mode
+    # (clear hover/focus state so result doesn't depend on where the real mouse cursor happens to be)
+    panel._headPtsBoxIsHovered = False
+    panel._headPtsBoxLastHoverTime = None
+    panel._headPtsTblWdgt.tableView.clearFocus()
+    # (use long timeout so "recently sampled" doesn't depend on how long the preceding screenshot steps took)
+    origAutoTimeout = panel._headPtsDensityAutoTimeoutField.value()
+    panel._headPtsDensityAutoTimeoutField.setValue(3600.)
+    densityCheckbox.setCheckState(QtCore.Qt.CheckState.PartiallyChecked)
+    await asyncio.sleep(0.5)
+    assert panel._headPtsDensityAutoTimeoutField.isEnabled()
+    assert panel._headPtsDensityIsShown, 'Should be shown in auto mode since head points were just sampled'
+
+    panel._headPtsDensityAutoTimeoutField.setValue(1.)
+    await asyncio.sleep(2.)
+    assert not panel._headPtsDensityIsShown, 'Should be hidden after auto timeout since last sample'
+    assert 'headPtsDensity' in panel._actors, 'Actor should be hidden, not removed, in auto mode'
+
+    panel._onHeadPtsBoxHoverChanged(True)  # simulate mouse entering head points section
+    await asyncio.sleep(0.5)
+    assert panel._headPtsDensityIsShown, 'Should be shown while head points section is hovered'
+    panel._onHeadPtsBoxHoverChanged(False)
+    await asyncio.sleep(0.2)
+    assert panel._headPtsDensityIsShown, 'Should still be shown shortly after mouse leaves'
+    await asyncio.sleep(2.)
+    assert not panel._headPtsDensityIsShown, 'Should be hidden after auto timeout since last hover'
+    panel._headPtsDensityAutoTimeoutField.setValue(origAutoTimeout)
+
+    # hide overlay so later screenshots are unaffected
+    densityCheckbox.setCheckState(QtCore.Qt.CheckState.Unchecked)
+    await asyncio.sleep(1.)
+    assert 'headPtsDensity' not in panel._actors
+    assert not panel._headPtsDensityIsShown
+    assert 'surf' in panel._actors
 
     # equivalent to clicking save button
     navigatorGUI.manageSessionPanel._onSaveSessionBtnClicked(checked=False)
@@ -307,6 +426,7 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
 
     # give time for initialization
     await navigatorGUI.subjectRegistrationPanel.finishedAsyncInitializationEvent.wait()
+    _disableHeadPtsDensityOverlay(navigatorGUI)
     await asyncio.sleep(1.)
 
     assert navigatorGUI.activeViewKey == navigatorGUI.subjectRegistrationPanel.key
@@ -467,6 +587,7 @@ async def test_headPointTrackerMoveHandling(navigatorGUIWithoutSession: Navigato
     await asyncio.sleep(1.)
     navigatorGUI._activateView(navigatorGUI.subjectRegistrationPanel.key)
     await navigatorGUI.subjectRegistrationPanel.finishedAsyncInitializationEvent.wait()
+    _disableHeadPtsDensityOverlay(navigatorGUI)
     await asyncio.sleep(1.)
 
     panel = navigatorGUI.subjectRegistrationPanel
@@ -585,6 +706,7 @@ async def test_fiducialConversion(navigatorGUIWithoutSession: NavigatorGUI,
 
     # give time for initialization
     await navigatorGUI.subjectRegistrationPanel.finishedAsyncInitializationEvent.wait()
+    _disableHeadPtsDensityOverlay(navigatorGUI)
     await asyncio.sleep(1.)
 
     assert navigatorGUI.activeViewKey == navigatorGUI.subjectRegistrationPanel.key

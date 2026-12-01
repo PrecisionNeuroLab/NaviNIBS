@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import inspect
 import json
 import logging
+from matplotlib.colors import LinearSegmentedColormap, to_rgb
 import numpy as np
 import os
 import pathlib
@@ -15,6 +16,7 @@ import qtawesome as qta
 from qtpy import QtWidgets, QtGui, QtCore
 import re
 import shutil
+import time
 import typing as tp
 
 from . import MainViewPanel
@@ -36,6 +38,8 @@ from NaviNIBS.util import makeStrUnique
 from NaviNIBS.util import exceptionToStr
 from NaviNIBS.util.GUI.ErrorDialog import asyncTryAndRaiseDialogOnError
 from NaviNIBS.util.GUI.Icons import getIcon
+from NaviNIBS.util.GUI.QCollapsibleSection import QCollapsibleSection
+from NaviNIBS.util.GUI.QMouseWheelAdjustmentGuard import preventAnnoyingScrollBehaviour
 from NaviNIBS.util.GUI.QFileSelectWidget import QFileSelectWidget
 from NaviNIBS.util.GUI.QLineEdit import QLineEditWithValidationFeedback
 from NaviNIBS.util.GUI.QTableWidgetDragRows import QTableWidgetDragRows
@@ -43,9 +47,27 @@ from NaviNIBS.util.numpy import array_equalish
 from NaviNIBS.util.pyvista import DefaultBackgroundPlotter
 from NaviNIBS.util.pyvista.dataset import find_closest_point, find_closest_cell
 from NaviNIBS.util.GUI.QueuedRedrawMixin import QueuedRedrawMixin
+from NaviNIBS.util.HeadPointCoverage import computeHeadPointCoverage, makeCoverageColormap
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
+class _HoverWatcher(QtCore.QObject):
+    """
+    Small event filter that invokes a callback with True / False when the mouse enters / leaves a watched widget.
+    """
+    def __init__(self, callback: tp.Callable[[bool], None], parent: QtCore.QObject | None = None):
+        super().__init__(parent)
+        self._callback = callback
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        match event.type():
+            case QtCore.QEvent.Type.Enter:
+                self._callback(True)
+            case QtCore.QEvent.Type.Leave:
+                self._callback(False)
+        return False
 
 
 @attrs.define
@@ -321,6 +343,13 @@ class SubjectRegistrationPanel(MainViewPanel):
     _icon: QtGui.QIcon = attrs.field(init=False, factory=lambda: getIcon('mdi6.head-snowflake'))
     _surfKey: str = 'skinDisplaySurf'
 
+    _skinColor: tp.ClassVar[str] = '#d9a5b2'
+    # density colormap starts at normal skin color so that overlay doesn't dominate the view, ramps to a
+    #  user-selectable color, then ends in a darker shade of that color
+    _headPtsDensityDefaultColor: tp.ClassVar[str] = '#e66180'
+    _headPtsDensityDarkShadeFactor: tp.ClassVar[float] = 0.35  # high end of colormap is selected color scaled by this
+    _headPtsDensityScalarBarTitle: tp.ClassVar[str] = 'Head pt density'
+
     _trackingStatusWdgt: TrackingStatusWidget = attrs.field(init=False)
     _fidTblWdgt: RegistrationFiducialsTableWidget = attrs.field(init=False)
     _headPtsTblWdgt: HeadPointsTableWidget = attrs.field(init=False)
@@ -333,6 +362,23 @@ class SubjectRegistrationPanel(MainViewPanel):
     _sampleHeadPtsBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _clearHeadPtsBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _showHeadPtDistToSkinCheckbox: QtWidgets.QCheckBox = attrs.field(init=False)
+    _showHeadPtsDensityCheckbox: QtWidgets.QCheckBox = attrs.field(init=False)
+    _headPtsDensitySigmaField: QtWidgets.QDoubleSpinBox = attrs.field(init=False)
+    _headPtsDensityColorMaxLowerField: QtWidgets.QDoubleSpinBox = attrs.field(init=False)
+    _headPtsDensityColorMaxUpperField: QtWidgets.QDoubleSpinBox = attrs.field(init=False)
+    _headPtsDensityColor: str = attrs.field(init=False, default='#e66180')  # see _headPtsDensityDefaultColor
+    _headPtsDensityColorBtn: QtWidgets.QPushButton = attrs.field(init=False)
+    _headPtsDensityColorResetBtn: QtWidgets.QPushButton = attrs.field(init=False)
+    _headPtsDensityStrengthField: QtWidgets.QSpinBox = attrs.field(init=False)
+    _headPtsDensityColorStartField: QtWidgets.QSpinBox = attrs.field(init=False)
+    _headPtsDensityAutoTimeoutField: QtWidgets.QDoubleSpinBox = attrs.field(init=False)
+    _headPtsVizSection: QCollapsibleSection = attrs.field(init=False)
+    _headPtsDensityAutoTimer: QtCore.QTimer = attrs.field(init=False)
+    _headPtsBoxHoverWatcher: _HoverWatcher = attrs.field(init=False)
+    _headPtsBoxIsHovered: bool = attrs.field(init=False, default=False)
+    _headPtsBoxLastHoverTime: float | None = attrs.field(init=False, default=None)  # from time.monotonic()
+    _headPtsDensityIsShown: bool | None = attrs.field(init=False, default=None)  # last applied visibility, None if unknown
+    _headPtsDensityMesh: pv.PolyData | None = attrs.field(init=False, default=None)  # may be a RemotePolyDataProxy
     _refineWeightsField: QLineEditWithValidationFeedback = attrs.field(init=False)
     _refineWithHeadpointsBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _plotter: DefaultBackgroundPlotter = attrs.field(init=False)
@@ -466,13 +512,150 @@ class SubjectRegistrationPanel(MainViewPanel):
         container.layout().setContentsMargins(0, 0, 0, 0)
         headPtsBox.layout().addWidget(container)
 
+        # visualization options, in a collapsible section (collapsed by default)
+        self._headPtsVizSection = QCollapsibleSection('Visualization options', doStartCollapsed=True)
+        vizLayout = QtWidgets.QFormLayout()
+        self._headPtsVizSection.innerWdgt.setLayout(vizLayout)
+        headPtsBox.layout().insertWidget(headPtsBox.layout().indexOf(container), self._headPtsVizSection.outerWdgt)
+
         self._showHeadPtDistToSkinCheckbox = QtWidgets.QCheckBox()
         self._showHeadPtDistToSkinCheckbox.setChecked(True)
         self._showHeadPtDistToSkinCheckbox.setToolTip(
             'Show lines from each sampled head point to the closest point on the skin surface')
         self._showHeadPtDistToSkinCheckbox.stateChanged.connect(
             lambda *_: self._redraw(which='headPtsDistToSkin'))
-        container.layout().addRow('Show dist to skin', self._showHeadPtDistToSkinCheckbox)
+        vizLayout.addRow('Show dist to skin', self._showHeadPtDistToSkinCheckbox)
+
+        self._showHeadPtsDensityCheckbox = QtWidgets.QCheckBox()
+        self._showHeadPtsDensityCheckbox.setTristate(True)
+        self._showHeadPtsDensityCheckbox.setCheckState(QtCore.Qt.CheckState.PartiallyChecked)  # auto
+        self._showHeadPtsDensityCheckbox.setToolTip(inspect.cleandoc(
+            """
+            Color the skin surface by Gaussian-smoothed head point density, to help identify where more head
+            points are needed (low density) or where a region has been disproportionately sampled (high density).
+            Clusters of points have disproportionate influence on head point-based registration refinement.
+
+            Density at each skin location is the sum over head points of exp(-d^2 / (2 sigma^2)), so is
+            approximately the number of head points within ~sigma.
+
+            Unchecked: never show. Checked: always show.
+            Partially checked (auto): show only when the head shape points section was recently moused over,
+            a head point was recently sampled, or the head points table is focused with a row selected.
+            """))
+        self._showHeadPtsDensityCheckbox.stateChanged.connect(lambda *_: self._onShowHeadPtsDensityChanged())
+        vizLayout.addRow('Show pt density', self._showHeadPtsDensityCheckbox)
+
+        self._headPtsDensitySigmaField = QtWidgets.QDoubleSpinBox()
+        preventAnnoyingScrollBehaviour(self._headPtsDensitySigmaField)
+        self._headPtsDensitySigmaField.setRange(1., 100.)
+        self._headPtsDensitySigmaField.setSingleStep(1.)
+        self._headPtsDensitySigmaField.setDecimals(1)
+        self._headPtsDensitySigmaField.setSuffix(' mm')
+        self._headPtsDensitySigmaField.setValue(20.)
+        self._headPtsDensitySigmaField.setKeyboardTracking(False)
+        self._headPtsDensitySigmaField.setToolTip(
+            'Standard deviation of Gaussian kernel used to smooth head point density')
+        self._headPtsDensitySigmaField.valueChanged.connect(lambda *_: self._redraw(which='headPtsDensity'))
+        vizLayout.addRow('Density sigma', self._headPtsDensitySigmaField)
+
+        densityColorContainer = QtWidgets.QWidget()
+        densityColorLayout = QtWidgets.QHBoxLayout()
+        densityColorLayout.setContentsMargins(0, 0, 0, 0)
+        densityColorContainer.setLayout(densityColorLayout)
+        self._headPtsDensityColorBtn = QtWidgets.QPushButton()
+        self._headPtsDensityColorBtn.setFixedWidth(48)
+        self._headPtsDensityColorBtn.setToolTip(
+            'Density overlay color. Colorscale ramps from normal skin color to this color, '
+            'then to a darker shade of this color at the highest densities.')
+        self._headPtsDensityColorBtn.clicked.connect(lambda *_: self._onHeadPtsDensityColorBtnClicked())
+        densityColorLayout.addWidget(self._headPtsDensityColorBtn)
+        self._headPtsDensityColorResetBtn = QtWidgets.QPushButton('Default')
+        self._headPtsDensityColorResetBtn.setToolTip('Reset to default density overlay color')
+        self._headPtsDensityColorResetBtn.clicked.connect(
+            lambda *_: self._setHeadPtsDensityColor(self._headPtsDensityDefaultColor))
+        densityColorLayout.addWidget(self._headPtsDensityColorResetBtn)
+        densityColorLayout.addStretch()
+        vizLayout.addRow('Density color', densityColorContainer)
+        self._updateHeadPtsDensityColorBtn()
+
+        self._headPtsDensityStrengthField = QtWidgets.QSpinBox()
+        preventAnnoyingScrollBehaviour(self._headPtsDensityStrengthField)
+        self._headPtsDensityStrengthField.setRange(0, 100)
+        self._headPtsDensityStrengthField.setSingleStep(10)
+        self._headPtsDensityStrengthField.setSuffix(' %')
+        self._headPtsDensityStrengthField.setValue(80)
+        self._headPtsDensityStrengthField.setKeyboardTracking(False)
+        self._headPtsDensityStrengthField.setToolTip(
+            'Strength of density overlay colors. Lower values blend density colors toward normal skin color, '
+            'to make head points and fiducials easier to see.')
+        self._headPtsDensityStrengthField.valueChanged.connect(lambda *_: self._onHeadPtsDensityCmapChanged())
+        vizLayout.addRow('Density overlay strength', self._headPtsDensityStrengthField)
+
+        self._headPtsDensityColorStartField = QtWidgets.QSpinBox()
+        preventAnnoyingScrollBehaviour(self._headPtsDensityColorStartField)
+        self._headPtsDensityColorStartField.setRange(0, 95)
+        self._headPtsDensityColorStartField.setSingleStep(5)
+        self._headPtsDensityColorStartField.setSuffix(' %')
+        self._headPtsDensityColorStartField.setValue(25)
+        self._headPtsDensityColorStartField.setKeyboardTracking(False)
+        self._headPtsDensityColorStartField.setToolTip(
+            'Fraction of the density colorscale range below which the skin is shown in normal skin color, with '
+            'overlay colors spread over the remaining range. Higher values focus the overlay on denser regions.')
+        self._headPtsDensityColorStartField.valueChanged.connect(lambda *_: self._onHeadPtsDensityCmapChanged())
+        vizLayout.addRow('Density color start', self._headPtsDensityColorStartField)
+
+        colorMaxTooltip = inspect.cleandoc(
+            """
+            Range within which the upper limit of the density colorscale is constrained. If the maximum density
+            falls within this range, the upper limit is autoset to the maximum density. Otherwise, it is clamped
+            to this range.
+            """)
+        self._headPtsDensityColorMaxLowerField = QtWidgets.QDoubleSpinBox()
+        self._headPtsDensityColorMaxUpperField = QtWidgets.QDoubleSpinBox()
+        for field, val in ((self._headPtsDensityColorMaxLowerField, 1.),
+                           (self._headPtsDensityColorMaxUpperField, 20.)):
+            preventAnnoyingScrollBehaviour(field)
+            field.setRange(0.1, 1000.)
+            field.setSingleStep(0.5)
+            field.setDecimals(1)
+            field.setValue(val)
+            field.setKeyboardTracking(False)
+            field.setToolTip(colorMaxTooltip)
+            field.valueChanged.connect(lambda *_: self._onHeadPtsDensityColorMaxRangeChanged())
+        self._onHeadPtsDensityColorMaxRangeChanged(doRedraw=False)  # set initial constraints between fields
+        colorMaxContainer = QtWidgets.QWidget()
+        colorMaxContainer.setLayout(QtWidgets.QHBoxLayout())
+        colorMaxContainer.layout().setContentsMargins(0, 0, 0, 0)
+        colorMaxContainer.layout().addWidget(self._headPtsDensityColorMaxLowerField)
+        colorMaxContainer.layout().addWidget(QtWidgets.QLabel('to'))
+        colorMaxContainer.layout().addWidget(self._headPtsDensityColorMaxUpperField)
+        colorMaxContainer.setToolTip(colorMaxTooltip)
+        vizLayout.addRow('Density color max range', colorMaxContainer)
+
+        self._headPtsDensityAutoTimeoutField = QtWidgets.QDoubleSpinBox()
+        preventAnnoyingScrollBehaviour(self._headPtsDensityAutoTimeoutField)
+        self._headPtsDensityAutoTimeoutField.setRange(1., 3600.)
+        self._headPtsDensityAutoTimeoutField.setSingleStep(5.)
+        self._headPtsDensityAutoTimeoutField.setDecimals(0)
+        self._headPtsDensityAutoTimeoutField.setSuffix(' s')
+        self._headPtsDensityAutoTimeoutField.setValue(30.)
+        self._headPtsDensityAutoTimeoutField.setKeyboardTracking(False)
+        self._headPtsDensityAutoTimeoutField.setToolTip(
+            'In auto mode, how long to keep showing density after the head shape points section was last '
+            'moused over or a head point was last sampled')
+        self._headPtsDensityAutoTimeoutField.valueChanged.connect(
+            lambda *_: self._redraw(which='headPtsDensityVisibility'))
+        vizLayout.addRow('Density auto timeout', self._headPtsDensityAutoTimeoutField)
+
+        self._onShowHeadPtsDensityChanged(doRedraw=False)  # set initial enabled state of density fields
+
+        # triggers for auto density visibility
+        self._headPtsDensityAutoTimer = QtCore.QTimer()
+        self._headPtsDensityAutoTimer.setSingleShot(True)
+        self._headPtsDensityAutoTimer.timeout.connect(lambda: self._redraw(which='headPtsDensityVisibility'))
+        self._headPtsBoxHoverWatcher = _HoverWatcher(callback=self._onHeadPtsBoxHoverChanged, parent=headPtsBox)
+        headPtsBox.installEventFilter(self._headPtsBoxHoverWatcher)
+        QtWidgets.QApplication.instance().focusChanged.connect(self._onAppFocusChanged)
 
         self._refineWeightsField = QLineEditWithValidationFeedback()
         container.layout().addRow('Refine weights', self._refineWeightsField)
@@ -561,7 +744,7 @@ class SubjectRegistrationPanel(MainViewPanel):
             self._onPanelInitializedAndSessionSet()
 
     def _onPanelInitializedAndSessionSet(self):
-        self.session.headModel.sigDataChanged.connect(lambda which: self._redraw(which=['initSurf', 'headPtsDistToSkin']))
+        self.session.headModel.sigDataChanged.connect(self._onHeadModelDataChanged)
         self.session.subjectRegistration.fiducials.sigItemsChanged.connect(self._onFiducialsChanged)
         self.session.subjectRegistration.sampledHeadPoints.sigHeadpointsChanged.connect(self._onHeadpointsChanged)
         self.session.subjectRegistration.sampledHeadPoints.sigAttribsChanged.connect(self._onHeadPointAttribsChanged)
@@ -587,6 +770,127 @@ class SubjectRegistrationPanel(MainViewPanel):
             self._redraw(which=['initSampledFids', 'alignBtn'])
         if attribs is None or 'timeLastSampled' in attribs:
             self._redraw(which='refineWithHeadPtsBtn')
+
+    def _onHeadModelDataChanged(self, which):
+        self._headPtsDensityMesh = None  # surface may have changed, so force rebuild of density mesh
+        if 'headPtsDensity' in self._actors:
+            self._plotter.remove_actor('headPtsDensity')
+            self._actors.pop('headPtsDensity')
+        self._redraw(which=['initSurf', 'headPtsDistToSkin', 'headPtsDensity'])
+
+    def _onShowHeadPtsDensityChanged(self, doRedraw: bool = True):
+        state = self._showHeadPtsDensityCheckbox.checkState()
+        isEnabled = state != QtCore.Qt.CheckState.Unchecked
+        for field in (self._headPtsDensitySigmaField,
+                      self._headPtsDensityColorBtn,
+                      self._headPtsDensityColorResetBtn,
+                      self._headPtsDensityStrengthField,
+                      self._headPtsDensityColorStartField,
+                      self._headPtsDensityColorMaxLowerField,
+                      self._headPtsDensityColorMaxUpperField):
+            field.setEnabled(isEnabled)
+        self._headPtsDensityAutoTimeoutField.setEnabled(state == QtCore.Qt.CheckState.PartiallyChecked)
+        if doRedraw:
+            self._redraw(which='headPtsDensity')
+
+    def _getHeadPtsDensityCmap(self) -> LinearSegmentedColormap:
+        """
+        Density colormap, with colors blended toward skin color according to configured overlay strength, and
+        skin color held up to configured color start fraction.
+        """
+        color = np.asarray(to_rgb(self._headPtsDensityColor))
+        return makeCoverageColormap(
+            colors=(self._skinColor, tuple(color), tuple(color * self._headPtsDensityDarkShadeFactor)),
+            baseColor=self._skinColor,
+            strength=self._headPtsDensityStrengthField.value() / 100,
+            startFraction=self._headPtsDensityColorStartField.value() / 100,
+            name='headPtsDensity')
+
+    def _updateHeadPtsDensityColorBtn(self):
+        self._headPtsDensityColorBtn.setStyleSheet(
+            f'QPushButton {{ background-color: {self._headPtsDensityColor}; }}')
+        self._headPtsDensityColorResetBtn.setVisible(
+            self._headPtsDensityColor.lower() != self._headPtsDensityDefaultColor.lower())
+
+    def _onHeadPtsDensityColorBtnClicked(self):
+        newColor = QtWidgets.QColorDialog.getColor(QtGui.QColor(self._headPtsDensityColor), self._wdgt,
+                                                   'Choose head point density color')
+        if newColor.isValid():
+            self._setHeadPtsDensityColor(newColor.name())
+
+    def _setHeadPtsDensityColor(self, color: str):
+        if color.lower() == self._headPtsDensityColor.lower():
+            return
+        logger.info(f'Changing head point density color to {color}')
+        self._headPtsDensityColor = color
+        self._updateHeadPtsDensityColorBtn()
+        self._onHeadPtsDensityCmapChanged()
+
+    def _onHeadPtsDensityCmapChanged(self):
+        # colormap can't be changed on existing actor, so remove it to force re-creation with new colormap
+        if 'headPtsDensity' in self._actors:
+            self._plotter.remove_actor('headPtsDensity')
+            self._actors.pop('headPtsDensity')
+            self._headPtsDensityIsShown = None
+        self._redraw(which='headPtsDensity')
+
+    def _onHeadPtsDensityColorMaxRangeChanged(self, doRedraw: bool = True):
+        # keep lower limit <= upper limit
+        self._headPtsDensityColorMaxUpperField.setMinimum(self._headPtsDensityColorMaxLowerField.value())
+        self._headPtsDensityColorMaxLowerField.setMaximum(self._headPtsDensityColorMaxUpperField.value())
+        if doRedraw:
+            self._redraw(which='headPtsDensity')
+
+    @property
+    def _isHeadPtsDensityAuto(self) -> bool:
+        return self._hasInitialized \
+            and self._showHeadPtsDensityCheckbox.checkState() == QtCore.Qt.CheckState.PartiallyChecked
+
+    @property
+    def _hasSampledHeadPts(self) -> bool:
+        return self.session is not None and len(self.session.subjectRegistration.sampledHeadPoints) > 0
+
+    def _onHeadPtsBoxHoverChanged(self, isHovered: bool):
+        self._headPtsBoxIsHovered = isHovered
+        if self._hasSampledHeadPts:
+            # only remember hovers that happened after at least one head point was sampled
+            self._headPtsBoxLastHoverTime = time.monotonic()
+        if self._isHeadPtsDensityAuto:
+            self._redraw(which='headPtsDensityVisibility')
+
+    def _onAppFocusChanged(self, old: QtWidgets.QWidget | None, new: QtWidgets.QWidget | None):
+        if self._isHeadPtsDensityAuto:
+            self._redraw(which='headPtsDensityVisibility')
+
+    def _getHeadPtsDensityAutoState(self) -> tuple[bool, float | None]:
+        """
+        Whether head point density should currently be shown in auto mode, and (if shown only due to
+        time-limited triggers) number of seconds until those triggers expire.
+        """
+        if not self._hasSampledHeadPts:
+            # nothing to show, and mouseover before any points were sampled shouldn't trigger overlay
+            return False, None
+
+        tableView = self._headPtsTblWdgt.tableView
+        focusWdgt = QtWidgets.QApplication.focusWidget()
+        isTableActive = focusWdgt is not None \
+                        and (focusWdgt is tableView or tableView.isAncestorOf(focusWdgt)) \
+                        and len(self._headPtsTblWdgt.selectedCollectionItemKeys) > 0
+        if self._headPtsBoxIsHovered or isTableActive:
+            return True, None
+
+        timeout = self._headPtsDensityAutoTimeoutField.value()
+        remaining = []
+        if self._headPtsBoxLastHoverTime is not None:
+            remaining.append(self._headPtsBoxLastHoverTime + timeout - time.monotonic())
+        timesSampled = [t for t in self.session.subjectRegistration.sampledHeadPoints.timesSampled
+                        if t is not None]
+        if len(timesSampled) > 0:
+            remaining.append(timeout - (datetime.today() - max(timesSampled)).total_seconds())
+        remaining = [r for r in remaining if r > 0]
+        if len(remaining) > 0:
+            return True, max(remaining)
+        return False, None
 
     def _onHeadpointsChanged(self, ptIndices: list[int], attribs: tp.Optional[list[str]] = None):
         self._redraw(which='initHeadPts')  # TODO: pass which indices to redraw to not entirely redraw each time there's a change
@@ -994,10 +1298,12 @@ class SubjectRegistrationPanel(MainViewPanel):
         elif which == 'initSurf':
             actorKey = 'surf'
             self._actors[actorKey] = self._plotter.add_mesh(mesh=getattr(self.session.headModel, self._surfKey),
-                                                          color='#d9a5b2',
+                                                          color=self._skinColor,
                                                           opacity=0.8,  # TODO: make GUI-configurable
                                                           name=actorKey,
                                                           **headMeshDefaultKwargs)
+            self._headPtsDensityIsShown = None  # force re-applying visibility to new surf actor
+            self._redraw(which='headPtsDensityVisibility')
 
         elif which == 'initSubjectTracker':
 
@@ -1292,10 +1598,10 @@ class SubjectRegistrationPanel(MainViewPanel):
                     if actorKey in self._actors:
                         self._plotter.remove_actor(actorKey)
                         self._actors.pop(actorKey)
-                self._redraw(which='headPtsDistToSkin')
+                self._redraw(which=['headPtsDistToSkin', 'headPtsDensity'])
                 return
 
-            self._redraw(which='headPtsDistToSkin')
+            self._redraw(which=['headPtsDistToSkin', 'headPtsDensity'])
 
             coords = applyTransform(self.session.subjectRegistration.trackerToMRITransf, np.asarray(self.session.subjectRegistration.sampledHeadPoints))
 
@@ -1342,7 +1648,11 @@ class SubjectRegistrationPanel(MainViewPanel):
                     self._actors.pop(actorKey)
 
         elif which == 'headPtsDistToSkin':
-            actorKey = 'headPtsToSkinLines'
+            # match colors of head points (see 'initHeadPts')
+            actorKeysAndColors = {
+                'headPtsToSkinLines': 'red',
+                'headPtsToSkinLines_selected': 'orange',
+            }
 
             subReg = self.session.subjectRegistration
             doShowLines = self._showHeadPtDistToSkinCheckbox.isChecked() \
@@ -1350,28 +1660,130 @@ class SubjectRegistrationPanel(MainViewPanel):
                           and subReg.trackerToMRITransf is not None \
                           and self.session.headModel.skinSurfIsSet
 
-            lines = []
+            linesByActorKey: dict[str, list[pv.PolyData]] = {key: [] for key in actorKeysAndColors}
             if doShowLines:
                 coords = applyTransform(subReg.trackerToMRITransf, np.asarray(subReg.sampledHeadPoints), doCheck=False)
                 _, closestPts = find_closest_cell(self.session.headModel.skinSurf, point=coords,
                                                   return_closest_point=True)
                 closestPts = np.atleast_2d(closestPts)
-                for coord, closestPt in zip(coords, closestPts):
+                selectedIndices = set(self._headPtsTblWdgt.selectedCollectionItemKeys)
+                for iPt, (coord, closestPt) in enumerate(zip(coords, closestPts)):
                     if np.linalg.norm(coord - closestPt) < 1e-3:
                         continue  # skip degenerate zero-length segments
-                    lines.append(pv.lines_from_points(np.vstack((coord, closestPt))))
+                    actorKey = 'headPtsToSkinLines_selected' if iPt in selectedIndices else 'headPtsToSkinLines'
+                    linesByActorKey[actorKey].append(pv.lines_from_points(np.vstack((coord, closestPt))))
 
-            if len(lines) > 0:
-                self._actors[actorKey] = self._plotter.addLineSegments(
-                    name=actorKey,
-                    lines=concatenateLineSegments(lines),
-                    color='gold',
-                    width=3
-                )
-            else:
+            for actorKey, color in actorKeysAndColors.items():
+                lines = linesByActorKey[actorKey]
+                if len(lines) > 0:
+                    self._actors[actorKey] = self._plotter.addLineSegments(
+                        name=actorKey,
+                        lines=concatenateLineSegments(lines),
+                        color=color,
+                        width=3
+                    )
+                else:
+                    if actorKey in self._actors:
+                        self._plotter.remove_actor(actorKey)
+                        self._actors.pop(actorKey)
+
+        elif which == 'headPtsDensity':
+            actorKey = 'headPtsDensity'
+            scalarsKey = 'headPtDensity'
+            scalarBarTitle = self._headPtsDensityScalarBarTitle
+
+            # TODO: consider fading vertices below the plane through planned NAS/LPA/RPA fiducials (lowered by
+            #  some margin to keep nose/cheeks) back to normal skin color, since regions like the neck and
+            #  underside of the mesh can't be sampled and will otherwise always look like coverage gaps.
+
+            subReg = self.session.subjectRegistration
+            doShow = self._showHeadPtsDensityCheckbox.checkState() != QtCore.Qt.CheckState.Unchecked \
+                     and len(subReg.sampledHeadPoints) > 0 \
+                     and subReg.trackerToMRITransf is not None \
+                     and self.session.headModel.skinSurfIsSet
+
+            if not doShow:
                 if actorKey in self._actors:
-                    self._plotter.remove_actor(actorKey)
+                    self._plotter.remove_actor(actorKey)  # also removes associated scalar bar
                     self._actors.pop(actorKey)
+                    self._headPtsDensityIsShown = None
+                    self._redraw(which='headPtsDensityVisibility')  # restore plain surface
+                return
+
+            coords = applyTransform(subReg.trackerToMRITransf, np.asarray(subReg.sampledHeadPoints), doCheck=False)
+            srcSurf = getattr(self.session.headModel, self._surfKey)
+            scalars = computeHeadPointCoverage(
+                vertices=srcSurf.points,
+                points=coords,
+                metric='density',
+                densitySigma=self._headPtsDensitySigmaField.value())
+
+            # autoset upper limit to max density, constrained to configured range
+            clim = (0., float(np.clip(np.max(scalars),
+                                      self._headPtsDensityColorMaxLowerField.value(),
+                                      self._headPtsDensityColorMaxUpperField.value())))
+
+            if self._headPtsDensityMesh is None:
+                mesh = pv.PolyData(srcSurf, deep=True)
+                mesh[scalarsKey] = scalars
+                if isinstance(self._plotter, RemotePlotterProxy):
+                    mesh = self._plotter.registerPolyData(polyData=mesh, id='SubjectRegistration_headPtsDensityMesh')
+                self._headPtsDensityMesh = mesh
+            else:
+                # only send updated scalars rather than whole mesh, to keep live updates during sampling cheap
+                with self._plotter.allowNonblockingCalls():
+                    self._headPtsDensityMesh[scalarsKey] = scalars
+
+            if actorKey not in self._actors:
+                self._actors[actorKey] = self._plotter.addMesh(
+                    mesh=self._headPtsDensityMesh,
+                    scalars=scalarsKey,
+                    rgb=False,
+                    cmap=self._getHeadPtsDensityCmap(),
+                    clim=clim,
+                    opacity=0.8,
+                    scalar_bar_args=dict(title=scalarBarTitle),
+                    name=actorKey,
+                    reset_camera=False,
+                    **headMeshDefaultKwargs)
+                self._headPtsDensityIsShown = None  # force applying visibility to new actor
+            else:
+                with self._plotter.allowNonblockingCalls():
+                    self._plotter.update_scalar_bar_range(clim, name=scalarBarTitle)
+
+            self._redraw(which='headPtsDensityVisibility')
+
+        elif which == 'headPtsDensityVisibility':
+            # Show either density overlay or plain skin surface (toggling visibility rather than re-adding actors,
+            # so that frequent changes in auto mode are cheap)
+            self._headPtsDensityAutoTimer.stop()
+
+            densityActor = self._actors.get('headPtsDensity', None)
+            if densityActor is None:
+                doShow = False
+            else:
+                match self._showHeadPtsDensityCheckbox.checkState():
+                    case QtCore.Qt.CheckState.PartiallyChecked:
+                        doShow, secUntilExpiry = self._getHeadPtsDensityAutoState()
+                        if secUntilExpiry is not None:
+                            self._headPtsDensityAutoTimer.start(int(secUntilExpiry * 1000) + 50)
+                    case QtCore.Qt.CheckState.Checked:
+                        doShow = True
+                    case _:
+                        doShow = False
+
+            if doShow == self._headPtsDensityIsShown:
+                return  # no change
+
+            surfActor = self._actors.get('surf', None)
+            with self._plotter.allowNonblockingCalls():
+                if densityActor is not None:
+                    densityActor.SetVisibility(doShow)
+                    self._plotter.setScalarBarVisibility(self._headPtsDensityScalarBarTitle, doShow)
+                if surfActor is not None:
+                    # hide plain surface while overlay is shown to avoid z-fighting
+                    surfActor.SetVisibility(not doShow)
+            self._headPtsDensityIsShown = doShow
 
         else:
             raise NotImplementedError('Unexpected redraw key: {}'.format(which))
