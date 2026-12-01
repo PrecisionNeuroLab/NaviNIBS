@@ -332,6 +332,7 @@ class SubjectRegistrationPanel(MainViewPanel):
     _alignToFiducialsBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _sampleHeadPtsBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _clearHeadPtsBtn: QtWidgets.QPushButton = attrs.field(init=False)
+    _showHeadPtDistToSkinCheckbox: QtWidgets.QCheckBox = attrs.field(init=False)
     _refineWeightsField: QLineEditWithValidationFeedback = attrs.field(init=False)
     _refineWithHeadpointsBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _plotter: DefaultBackgroundPlotter = attrs.field(init=False)
@@ -464,6 +465,15 @@ class SubjectRegistrationPanel(MainViewPanel):
         container.setLayout(QtWidgets.QFormLayout())
         container.layout().setContentsMargins(0, 0, 0, 0)
         headPtsBox.layout().addWidget(container)
+
+        self._showHeadPtDistToSkinCheckbox = QtWidgets.QCheckBox()
+        self._showHeadPtDistToSkinCheckbox.setChecked(True)
+        self._showHeadPtDistToSkinCheckbox.setToolTip(
+            'Show lines from each sampled head point to the closest point on the skin surface')
+        self._showHeadPtDistToSkinCheckbox.stateChanged.connect(
+            lambda *_: self._redraw(which='headPtsDistToSkin'))
+        container.layout().addRow('Show dist to skin', self._showHeadPtDistToSkinCheckbox)
+
         self._refineWeightsField = QLineEditWithValidationFeedback()
         container.layout().addRow('Refine weights', self._refineWeightsField)
         self._refineWeightsField.setToolTip(
@@ -551,7 +561,7 @@ class SubjectRegistrationPanel(MainViewPanel):
             self._onPanelInitializedAndSessionSet()
 
     def _onPanelInitializedAndSessionSet(self):
-        self.session.headModel.sigDataChanged.connect(lambda which: self._redraw(which='initSurf'))
+        self.session.headModel.sigDataChanged.connect(lambda which: self._redraw(which=['initSurf', 'headPtsDistToSkin']))
         self.session.subjectRegistration.fiducials.sigItemsChanged.connect(self._onFiducialsChanged)
         self.session.subjectRegistration.sampledHeadPoints.sigHeadpointsChanged.connect(self._onHeadpointsChanged)
         self.session.subjectRegistration.sampledHeadPoints.sigAttribsChanged.connect(self._onHeadPointAttribsChanged)
@@ -1282,7 +1292,10 @@ class SubjectRegistrationPanel(MainViewPanel):
                     if actorKey in self._actors:
                         self._plotter.remove_actor(actorKey)
                         self._actors.pop(actorKey)
+                self._redraw(which='headPtsDistToSkin')
                 return
+
+            self._redraw(which='headPtsDistToSkin')
 
             coords = applyTransform(self.session.subjectRegistration.trackerToMRITransf, np.asarray(self.session.subjectRegistration.sampledHeadPoints))
 
@@ -1322,6 +1335,38 @@ class SubjectRegistrationPanel(MainViewPanel):
                     render_points_as_spheres=True,
                     reset_camera=False,
                     render=False
+                )
+            else:
+                if actorKey in self._actors:
+                    self._plotter.remove_actor(actorKey)
+                    self._actors.pop(actorKey)
+
+        elif which == 'headPtsDistToSkin':
+            actorKey = 'headPtsToSkinLines'
+
+            subReg = self.session.subjectRegistration
+            doShowLines = self._showHeadPtDistToSkinCheckbox.isChecked() \
+                          and len(subReg.sampledHeadPoints) > 0 \
+                          and subReg.trackerToMRITransf is not None \
+                          and self.session.headModel.skinSurfIsSet
+
+            lines = []
+            if doShowLines:
+                coords = applyTransform(subReg.trackerToMRITransf, np.asarray(subReg.sampledHeadPoints), doCheck=False)
+                _, closestPts = find_closest_cell(self.session.headModel.skinSurf, point=coords,
+                                                  return_closest_point=True)
+                closestPts = np.atleast_2d(closestPts)
+                for coord, closestPt in zip(coords, closestPts):
+                    if np.linalg.norm(coord - closestPt) < 1e-3:
+                        continue  # skip degenerate zero-length segments
+                    lines.append(pv.lines_from_points(np.vstack((coord, closestPt))))
+
+            if len(lines) > 0:
+                self._actors[actorKey] = self._plotter.addLineSegments(
+                    name=actorKey,
+                    lines=concatenateLineSegments(lines),
+                    color='gold',
+                    width=3
                 )
             else:
                 if actorKey in self._actors:

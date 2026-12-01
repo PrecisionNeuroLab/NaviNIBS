@@ -24,7 +24,7 @@ class HeadPointsTableModel(CollectionTableModel[int, HeadPoints, HeadPoint]):
             XYZ=self._getXYZForIndex
         )
         self._columnLabels = dict(
-            distFromSkin='Dist from skin (mm)',
+            distFromSkin='Dist to skin (mm)',
             XYZ='XYZ (tracker rel.)'
         )
 
