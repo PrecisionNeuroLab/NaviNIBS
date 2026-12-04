@@ -18,10 +18,11 @@ def composeTransform(R: np.ndarray, p: tp.Optional[np.ndarray] = None) -> np.nda
 def decomposeTransform(A2B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """
     Extract translation and rotation components from transform. Assume the transform is rigid.
-    :return: (3x3 rotation matrix, 3-elem translation vector)
+    :param A2B: 4x4 transform, or (N, 4, 4) stack of transforms
+    :return: (3x3 rotation matrix, 3-elem translation vector), or ((N, 3, 3), (N, 3)) if given a stack of transforms
     """
-    R = A2B[0:3, 0:3]
-    T = A2B[0:3, 3]
+    R = A2B[..., 0:3, 0:3]
+    T = A2B[..., 0:3, 3]
     return R, T
 
 
@@ -40,6 +41,41 @@ def _pttTransform_noCheck(A2B: np.ndarray, PA: np.ndarray) -> np.ndarray:
     raise ValueError("Cannot transform array with more than 2 dimensions")
 
 
+def _applyHomogeneousTransform(A2B: tp.Union[np.ndarray, tp.Iterable[np.ndarray]],
+                               vecs: np.ndarray,
+                               toHomogeneous: tp.Callable[[np.ndarray], np.ndarray],
+                               doCheck: bool,
+                               doStrictCheck: bool) -> np.ndarray:
+    vecs = np.asarray(vecs)
+    if vecs.ndim == 1:
+        didInsertAxis = True
+        vecs = vecs[np.newaxis, :]
+    else:
+        didInsertAxis = False
+        assert vecs.shape[1] == 3
+
+    if not isinstance(A2B, np.ndarray):
+        A2B = concatenateTransforms(A2B)
+
+    if A2B.ndim == 3:
+        # stack of transforms, each applied to corresponding vector (or a single vector broadcast to all transforms)
+        if doCheck:
+            for A2B_i in A2B:
+                ptt.check_transform(A2B_i, strict_check=doStrictCheck)
+        if vecs.shape[0] not in (1, A2B.shape[0]):
+            raise ValueError(f'Number of vectors ({vecs.shape[0]}) does not match number of transforms ({A2B.shape[0]})')
+        return (A2B @ toHomogeneous(vecs)[..., np.newaxis])[:, 0:3, 0]
+
+    if not doCheck:
+        # adapt ptt.transform here since it doesn't allow bypassing check
+        result = _pttTransform_noCheck(A2B, toHomogeneous(vecs))[:, 0:3]
+    else:
+        result = ptt.transform(A2B, toHomogeneous(vecs), strict_check=doStrictCheck)[:, 0:3]
+    if didInsertAxis:
+        result = result[0, :]
+    return result
+
+
 def applyTransform(A2B: tp.Union[np.ndarray, tp.Iterable[np.ndarray]],
                    pts: np.ndarray,
                    doCheck: bool = True,
@@ -48,53 +84,27 @@ def applyTransform(A2B: tp.Union[np.ndarray, tp.Iterable[np.ndarray]],
     Apply 4x4 transform(s) to a set of points
     :param A2B: single 4x4 transform, or iterable of 4x4 transforms. If multiple, will apply in reversed order, so that
         `applyTransform([space1ToSpace2Transf, space2TransfToSpace3Transf], pts)` correctly transforms from space1 to space3
-        as might be expected with `space2TransfToSpace3Transf @ space1ToSpace2Transf @ augmentedPts`
+        as might be expected with `space2TransfToSpace3Transf @ space1ToSpace2Transf @ augmentedPts`.
+        Can also be an (M, 4, 4) array (or iterable including such arrays, which will be broadcast when concatenated)
+        to apply a different transform to each point; see `pts`.
     :param pts: Nx3 points. Or can be in shape (3,) and will return transformed points with same shape.
+        If A2B is a stack of M transforms, pts must be (M, 3) (transform i applied to point i) or (3,) / (1, 3)
+        (same point transformed by each transform), and result is (M, 3).
     :param: doCheck: whether to check that transform is valid
     :param: doStrictCheck: whether raise error if transform is not valid
     :return: transformed points
     """
-    if pts.ndim == 1:
-        didInsertAxis = True
-        pts = pts[np.newaxis, :]
-    else:
-        didInsertAxis = False
-        assert pts.shape[1] == 3
-
-    if not isinstance(A2B, np.ndarray):
-        A2B = concatenateTransforms(A2B)
-
-    if not doCheck:
-        # adapt ptt.transform here since it doesn't allow bypassing check
-        result = _pttTransform_noCheck(A2B, ptt.vectors_to_points(pts))[:, 0:3]
-    else:
-        result = ptt.transform(A2B, ptt.vectors_to_points(pts), strict_check=doStrictCheck)[:, 0:3]
-    if didInsertAxis:
-        result = result[0, :]
-    return result
+    return _applyHomogeneousTransform(A2B, pts, ptt.vectors_to_points, doCheck=doCheck, doStrictCheck=doStrictCheck)
 
 
-def applyDirectionTransform(A2B: np.ndarray,
+def applyDirectionTransform(A2B: tp.Union[np.ndarray, tp.Iterable[np.ndarray]],
                             dirs: np.ndarray,
                             doCheck: bool = True,
                             doStrictCheck: bool = True) -> np.ndarray:
-    if dirs.ndim == 1:
-        didInsertAxis = True
-        dirs = dirs[np.newaxis, :]
-    else:
-        didInsertAxis = False
-        assert dirs.shape[1] == 3
-
-    if not isinstance(A2B, np.ndarray):
-        A2B = concatenateTransforms(A2B)
-
-    if not doCheck:
-        result = _pttTransform_noCheck(A2B, ptt.vectors_to_directions(dirs))[:, 0:3]
-    else:
-        result = ptt.transform(A2B, ptt.vectors_to_directions(dirs), strict_check=doStrictCheck)[:, 0:3]
-    if didInsertAxis:
-        result = result[0, :]
-    return result
+    """
+    Same as `applyTransform`, but for direction vectors (i.e. ignoring translation)
+    """
+    return _applyHomogeneousTransform(A2B, dirs, ptt.vectors_to_directions, doCheck=doCheck, doStrictCheck=doStrictCheck)
 
 
 def concatenateTransforms(A2B: tp.Iterable[np.ndarray]) -> np.ndarray:
@@ -102,6 +112,9 @@ def concatenateTransforms(A2B: tp.Iterable[np.ndarray]) -> np.ndarray:
     Combine transforms in **reverse** order, using same ordering convention as `applyTransform`, such that
     `applyTransform(concatenateTransforms([space1ToSpace2Transf, space2TransfToSpace3Transf]), pts)` correctly transforms from space1 to space3
     as might be expected with `space2TransfToSpace3Transf @ space1ToSpace2Transf @ augmentedPts`
+
+    Any element may instead be an (N, 4, 4) stack of transforms, in which case the result is an (N, 4, 4) stack
+    (with single transforms broadcast across the stack).
     """
     A2B_combined = np.eye(4)
     for A2B_i in A2B:
