@@ -1,6 +1,11 @@
+import builtins
+from dataclasses import dataclass
+import functools
 import json
+import re
 import sys
 import logging
+import threading
 
 import numpy as np
 import pytransform3d.rotations as ptr
@@ -201,7 +206,87 @@ def calculateRotationMatrixFromVectorToVector(vecA: np.ndarray, vecB: np.ndarray
     return ptr.matrix_from_axis_angle(np.append(vec_rotAxis, rotAngle))
 
 
-def estimateAligningTransform(ptsA: np.ndarray, ptsB: np.ndarray, method: str = 'kabsch-svd', weights: tp.Optional[np.ndarray] = None) -> np.ndarray:
+@dataclass
+class ICPProgress:
+    """
+    Progress update emitted during ICP-based alignment (see `estimateAligningTransform`).
+    """
+    stage: str
+    """Human-readable description of current stage"""
+    iteration: int | None = None
+    """Number of ICP iterations completed so far, if iterating has started"""
+    residualStd: float | None = None
+    """Standard deviation of point-to-plane residuals (in input units) after latest iteration, if known"""
+    converged: bool = False
+
+
+@functools.cache
+def _getSimpleICPIterationLinePattern() -> re.Pattern:
+    # compiled lazily (only needed when running ICP with a progress callback)
+    return re.compile(r'^\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\S+)\s*\|\s*(\S+)\s*$')
+
+# simpleicp reports progress only via print(), so we temporarily shadow `print` in its module namespace to
+# intercept messages. This lock prevents concurrent runs from clobbering each other's interceptor.
+_simpleICPPrintInterceptLock = threading.Lock()
+
+
+def _runSimpleICP(ptsA: np.ndarray, ptsB: np.ndarray, runKwargs: dict,
+                  progressCallback: tp.Callable[[ICPProgress], None] | None) -> np.ndarray:
+    import simpleicp
+    import simpleicp.simpleicp as simpleicpModule
+
+    pc_fix = simpleicp.PointCloud(ptsB, columns=('x', 'y', 'z'))
+    pc_mov = simpleicp.PointCloud(ptsA, columns=('x', 'y', 'z'))
+    icp = simpleicp.SimpleICP()
+    icp.add_point_clouds(pc_fix, pc_mov)
+
+    if progressCallback is None:
+        H, X_mov_transformed, rigid_body_transformation_params, _ = icp.run(**runKwargs)
+        return H
+
+    lastIteration = 0
+    iterationLinePattern = _getSimpleICPIterationLinePattern()
+
+    def interceptPrint(*args, **kwargs):
+        nonlocal lastIteration
+        builtins.print(*args, **kwargs)  # preserve original console output
+
+        msg = ' '.join(str(arg) for arg in args)
+        progress = None
+        if msg.startswith('Select points for correspondences'):
+            progress = ICPProgress(stage='Selecting correspondence points')
+        elif msg.startswith('Estimate normals'):
+            progress = ICPProgress(stage='Estimating surface normals')
+        elif msg.startswith('Start iterations'):
+            progress = ICPProgress(stage='Iterating', iteration=0)
+        elif msg.startswith('Convergence criteria fulfilled'):
+            # note: simpleicp breaks out of loop before printing stats for the converging iteration
+            lastIteration += 1
+            progress = ICPProgress(stage='Converged', iteration=lastIteration, converged=True)
+        elif (match := iterationLinePattern.match(msg)) is not None:
+            lastIteration = int(match.group(1))
+            try:
+                residualStd = float(match.group(4))
+            except ValueError:
+                residualStd = None
+            progress = ICPProgress(stage='Iterating', iteration=lastIteration, residualStd=residualStd)
+
+        if progress is not None:
+            progressCallback(progress)  # may raise to abort ICP
+
+    with _simpleICPPrintInterceptLock:
+        simpleicpModule.print = interceptPrint
+        try:
+            H, X_mov_transformed, rigid_body_transformation_params, _ = icp.run(**runKwargs)
+        finally:
+            del simpleicpModule.print
+
+    return H
+
+
+def estimateAligningTransform(ptsA: np.ndarray, ptsB: np.ndarray, method: str = 'kabsch-svd',
+                              weights: tp.Optional[np.ndarray] = None,
+                              progressCallback: tp.Callable[[ICPProgress], None] | None = None) -> np.ndarray:
     """
     Estimate a transform that aligns one set of points onto another.
 
@@ -220,7 +305,10 @@ def estimateAligningTransform(ptsA: np.ndarray, ptsB: np.ndarray, method: str = 
             Kabsch weighted algorithm will be used. Weights should be of length equal to number of points in ptsA and ptsB.
         elif method == 'ICP':
             Weights should be of length 6, with values as defined by simpleicp's `rbp_observation_weights` argument.
-    :return: A2B, 4x4 transform aligning ptsA to ptsB 
+    :param progressCallback: only used for method == 'ICP'. If specified, called (from the calling thread) with
+        an `ICPProgress` at each stage / iteration. The callback may raise an exception to abort alignment, which
+        will propagate out of this function.
+    :return: A2B, 4x4 transform aligning ptsA to ptsB
     """
 
     match method:
@@ -271,15 +359,7 @@ def estimateAligningTransform(ptsA: np.ndarray, ptsB: np.ndarray, method: str = 
                 assert len(weights) == 6
                 runKwargs['rbp_observation_weights'] = weights
 
-            import simpleicp
-
-            pc_fix = simpleicp.PointCloud(ptsB, columns=('x', 'y', 'z'))
-            pc_mov = simpleicp.PointCloud(ptsA, columns=('x', 'y', 'z'))
-            icp = simpleicp.SimpleICP()
-            icp.add_point_clouds(pc_fix, pc_mov)
-            H, X_mov_transformed, rigid_body_transformation_params, _ = icp.run(**runKwargs)
-
-            return H
+            return _runSimpleICP(ptsA, ptsB, runKwargs=runKwargs, progressCallback=progressCallback)
 
         case _:
             raise NotImplementedError()

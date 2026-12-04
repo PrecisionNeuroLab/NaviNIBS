@@ -4,6 +4,7 @@ import asyncio
 
 import attrs
 from datetime import datetime, timedelta
+import functools
 import inspect
 import json
 import logging
@@ -16,6 +17,7 @@ import qtawesome as qta
 from qtpy import QtWidgets, QtGui, QtCore
 import re
 import shutil
+import threading
 import time
 import typing as tp
 
@@ -33,7 +35,7 @@ if tp.TYPE_CHECKING:
     from NaviNIBS.util.pyvista import Actor
 from NaviNIBS.util.pyvista import setActorUserTransform, RemotePlotterProxy, concatenateLineSegments
 from NaviNIBS.util.Signaler import Signal
-from NaviNIBS.util.Transforms import applyTransform, invertTransform, transformToString, stringToTransform, estimateAligningTransform, concatenateTransforms
+from NaviNIBS.util.Transforms import applyTransform, invertTransform, transformToString, stringToTransform, estimateAligningTransform, concatenateTransforms, ICPProgress
 from NaviNIBS.util import makeStrUnique
 from NaviNIBS.util import exceptionToStr
 from NaviNIBS.util.GUI.ErrorDialog import asyncTryAndRaiseDialogOnError
@@ -267,6 +269,150 @@ class _PointerDistanceReadouts(QueuedRedrawMixin):
                 self._distToSampledFidReadout.label = f'Dist to sampled {whichFidClosest}'
 
 
+class _HeadPointRefinementCancelled(Exception):
+    pass
+
+
+def _distsToSurf(surf: pv.PolyData, pts: np.ndarray) -> np.ndarray:
+    _, closestPts = find_closest_cell(surf, point=pts, return_closest_point=True)
+    closestPts = np.atleast_2d(closestPts)
+    return np.linalg.norm(pts - closestPts, axis=1)
+
+
+def _fiducialErrors(fiducials: tp.Iterable[Fiducial], trackerToMRITransf: np.ndarray) -> dict[str, float]:
+    """
+    Distance between each planned fiducial and corresponding sampled fiducial, after transforming the sampled fiducial
+    into MRI space with the given transform.
+    """
+    errors = dict()
+    for fid in fiducials:
+        if fid.plannedCoord is None or fid.sampledCoord is None:
+            continue
+        sampledCoord_MRISpace = applyTransform(trackerToMRITransf, fid.sampledCoord, doCheck=False)
+        errors[fid.key] = float(np.linalg.norm(sampledCoord_MRISpace - fid.plannedCoord))
+    return errors
+
+
+@attrs.define(kw_only=True)
+class HeadPointRefinementSummary:
+    """
+    Summary of results of refining subject registration with sampled head points.
+
+    All distances are in mm, in MRI space.
+    """
+    numHeadPts: int
+    alignmentWeights: np.ndarray | None
+    duration: float
+    """Duration of the ICP computation, in seconds"""
+    numIterations: int | None
+    converged: bool | None
+    origTrackerToMRITransf: np.ndarray
+    newTrackerToMRITransf: np.ndarray
+    rotationAngle: float
+    """Magnitude of rotation component of registration change, in degrees"""
+    headPtDisplacements: np.ndarray
+    """Distance each head point moved (in MRI space) due to the registration change"""
+    distsToSkinBefore: np.ndarray | None
+    distsToSkinAfter: np.ndarray | None
+    fidErrorsBefore: dict[str, float]
+    """Distances between planned and registered sampled fiducials before refinement"""
+    fidErrorsAfter: dict[str, float]
+
+    @classmethod
+    def compute(cls, *,
+                headPts_trackerSpace: np.ndarray,
+                origTrackerToMRITransf: np.ndarray,
+                newTrackerToMRITransf: np.ndarray,
+                skinSurf: pv.PolyData | None,
+                fiducials: tp.Iterable[Fiducial],
+                alignmentWeights: np.ndarray | None,
+                duration: float,
+                latestProgress: ICPProgress | None) -> HeadPointRefinementSummary:
+
+        headPtsBefore = applyTransform(origTrackerToMRITransf, headPts_trackerSpace, doCheck=False)
+        headPtsAfter = applyTransform(newTrackerToMRITransf, headPts_trackerSpace, doCheck=False)
+
+        extraTransf = concatenateTransforms([invertTransform(origTrackerToMRITransf), newTrackerToMRITransf])
+        R = extraTransf[:3, :3]
+        rotationAngle = float(np.rad2deg(np.arccos(np.clip((np.trace(R) - 1) / 2, -1., 1.))))
+
+        if skinSurf is not None:
+            distsToSkinBefore = _distsToSurf(skinSurf, headPtsBefore)
+            distsToSkinAfter = _distsToSurf(skinSurf, headPtsAfter)
+        else:
+            distsToSkinBefore = None
+            distsToSkinAfter = None
+
+        fiducials = list(fiducials)
+
+        return cls(
+            numHeadPts=headPts_trackerSpace.shape[0],
+            alignmentWeights=alignmentWeights,
+            duration=duration,
+            numIterations=latestProgress.iteration if latestProgress is not None else None,
+            converged=latestProgress.converged if latestProgress is not None else None,
+            origTrackerToMRITransf=origTrackerToMRITransf,
+            newTrackerToMRITransf=newTrackerToMRITransf,
+            rotationAngle=rotationAngle,
+            headPtDisplacements=np.linalg.norm(headPtsAfter - headPtsBefore, axis=1),
+            distsToSkinBefore=distsToSkinBefore,
+            distsToSkinAfter=distsToSkinAfter,
+            fidErrorsBefore=_fiducialErrors(fiducials, origTrackerToMRITransf),
+            fidErrorsAfter=_fiducialErrors(fiducials, newTrackerToMRITransf),
+        )
+
+    def toHTML(self) -> str:
+        def mm(val: float | np.floating) -> str:
+            return f'{val:.1f} mm'
+
+        def row(label: str, before: str, after: str, bold: bool = False) -> str:
+            cells = [label, before, '&rarr;', after]
+            if bold:
+                cells = [f'<b>{cell}</b>' for cell in cells]
+            return '<tr>' + ''.join(f'<td style="padding: 0 6px;">{cell}</td>' for cell in cells) + '</tr>'
+
+        iterStr = ''
+        if self.numIterations is not None:
+            iterStr = f'{self.numIterations} iteration{"s" if self.numIterations != 1 else ""}'
+            if self.converged is False:
+                iterStr += ', did not converge'
+            iterStr = f', {iterStr}'
+
+        html = (f'<p>Refined registration using <b>{self.numHeadPts}</b> head points '
+                f'({self.duration:.1f} s{iterStr}).</p>')
+
+        if self.alignmentWeights is not None:
+            weightsStr = ', '.join(f'{weight:g}' for weight in np.asarray(self.alignmentWeights).ravel())
+            html += f'<p>Refinement weights: [{weightsStr}]</p>'
+
+        html += (f'<p>Registration change moved head points by <b>{mm(self.headPtDisplacements.mean())}</b> '
+                 f'on average (max {mm(self.headPtDisplacements.max())}), '
+                 f'with {self.rotationAngle:.1f}&deg; rotation.</p>')
+
+        rows = []
+        if self.distsToSkinBefore is not None and self.distsToSkinAfter is not None:
+            rows.append('<tr><td colspan="4"><i>Head point distance to skin</i></td></tr>')
+            rows.append(row('Mean', mm(self.distsToSkinBefore.mean()), mm(self.distsToSkinAfter.mean()), bold=True))
+            rows.append(row('Median', mm(np.median(self.distsToSkinBefore)), mm(np.median(self.distsToSkinAfter))))
+            rows.append(row('Max', mm(self.distsToSkinBefore.max()), mm(self.distsToSkinAfter.max())))
+
+        commonFidKeys = [key for key in self.fidErrorsBefore if key in self.fidErrorsAfter]
+        if len(commonFidKeys) > 0:
+            rows.append('<tr><td colspan="4"><i>Fiducial error (planned vs. sampled)</i></td></tr>')
+            for key in commonFidKeys:
+                rows.append(row(key, mm(self.fidErrorsBefore[key]), mm(self.fidErrorsAfter[key])))
+            if len(commonFidKeys) > 1:
+                rows.append(row('Mean',
+                                mm(np.mean([self.fidErrorsBefore[key] for key in commonFidKeys])),
+                                mm(np.mean([self.fidErrorsAfter[key] for key in commonFidKeys])),
+                                bold=True))
+
+        if len(rows) > 0:
+            html += '<table>' + ''.join(rows) + '</table>'
+
+        return html
+
+
 @attrs.define
 class SubjectRegistrationPanel(MainViewPanel):
     """
@@ -381,6 +527,12 @@ class SubjectRegistrationPanel(MainViewPanel):
     _headPtsDensityMesh: pv.PolyData | None = attrs.field(init=False, default=None)  # may be a RemotePolyDataProxy
     _refineWeightsField: QLineEditWithValidationFeedback = attrs.field(init=False)
     _refineWithHeadpointsBtn: QtWidgets.QPushButton = attrs.field(init=False)
+    _isRefiningWithHeadPoints: bool = attrs.field(init=False, default=False)
+    _refinementTask: asyncio.Task | None = attrs.field(init=False, default=None)
+    """Most recent head point refinement task. Tests can await this to wait for refinement to finish."""
+    _refinementProgressDialog: QtWidgets.QProgressDialog | None = attrs.field(init=False, default=None)
+    _nonBlockingDialogs: list[QtWidgets.QMessageBox] = attrs.field(init=False, factory=list)
+    """References to open non-blocking dialogs, to prevent them from being garbage collected"""
     _plotter: DefaultBackgroundPlotter = attrs.field(init=False)
     _actors: tp.Dict[str, tp.Optional[Actor]] = attrs.field(init=False, factory=dict)
     _pointerDistanceReadouts: _PointerDistanceReadouts = attrs.field(init=False)
@@ -1236,15 +1388,24 @@ class SubjectRegistrationPanel(MainViewPanel):
         self._redraw(which='initHeadPts')  # TODO: redraw just previously and currently selected points instead of all
 
     def _onAlignToHeadPtsBtnClicked(self):
+        if self._isRefiningWithHeadPoints:
+            logger.warning('Head point refinement already in progress, ignoring new request')
+            return
 
-        logger.info('Aligning to head points')
+        self._isRefiningWithHeadPoints = True
+        self._redraw(which='refineWithHeadPtsBtn')
+        self._refinementTask = asyncio.create_task(self._refineWithHeadPointsAndRaiseDialogOnError_async(),
+                                                   name='Refine registration with head points')
 
-        sampledHeadPts_trackerSpace = np.asarray(self.session.subjectRegistration.sampledHeadPoints)
-        sampledHeadPts_MRISpace = applyTransform(self.session.subjectRegistration.trackerToMRITransf, sampledHeadPts_trackerSpace)
+    async def _refineWithHeadPointsAndRaiseDialogOnError_async(self):
+        try:
+            await asyncTryAndRaiseDialogOnError(self._refineWithHeadPoints_async)
+        finally:
+            self._isRefiningWithHeadPoints = False
+            self._redraw(which='refineWithHeadPtsBtn')
 
-        meshHeadPts_MRISpace = self.session.headModel.skinSurf.points
-
-        alignmentWeights = self.session.subjectRegistration.sampledHeadPoints.alignmentWeights
+    @staticmethod
+    def _convertHeadPtAlignmentWeightsForICP(alignmentWeights: np.ndarray | None) -> np.ndarray | None:
         if alignmentWeights is not None:
             match len(alignmentWeights):
                 case 1:
@@ -1266,15 +1427,186 @@ class SubjectRegistrationPanel(MainViewPanel):
         else:
             icpObservationWeights = None
 
-        # TODO: offload this to a separate thread/process so it doesn't block main GUI
-        # (but then also need to implement progress bar, option to cancel, locking of other dependent GUI controls)
-        extraTransf = estimateAligningTransform(sampledHeadPts_MRISpace, meshHeadPts_MRISpace,
-                                                method='ICP',
-                                                weights=icpObservationWeights)
+        return icpObservationWeights
 
-        logger.info(f'Extra transf from refinining head points: {extraTransf}')
+    async def _refineWithHeadPoints_async(self):
+        logger.info('Refining registration with head points')
 
-        self.session.subjectRegistration.trackerToMRITransf = concatenateTransforms([self.session.subjectRegistration.trackerToMRITransf, extraTransf])
+        session = self.session
+        subReg = session.subjectRegistration
+
+        # copy inputs so the computation (in a worker thread) is unaffected by any concurrent changes
+        origTrackerToMRITransf = subReg.trackerToMRITransf.copy()
+        sampledHeadPts_trackerSpace = np.array(subReg.sampledHeadPoints, dtype=np.float64)
+        sampledHeadPts_MRISpace = applyTransform(origTrackerToMRITransf, sampledHeadPts_trackerSpace)
+        meshHeadPts_MRISpace = np.array(session.headModel.skinSurf.points, dtype=np.float64)
+        alignmentWeights = subReg.sampledHeadPoints.alignmentWeights
+        if alignmentWeights is not None:
+            alignmentWeights = np.array(alignmentWeights)
+        icpObservationWeights = self._convertHeadPtAlignmentWeightsForICP(alignmentWeights)
+
+        loop = asyncio.get_running_loop()
+        cancelEvent = threading.Event()
+        latestProgress: ICPProgress | None = None
+
+        progressDialog = self._createRefinementProgressDialog(numHeadPts=sampledHeadPts_trackerSpace.shape[0],
+                                                              cancelEvent=cancelEvent)
+
+        def onProgress_mainThread(progress: ICPProgress):
+            nonlocal latestProgress
+            latestProgress = progress
+            if not cancelEvent.is_set() and progressDialog is self._refinementProgressDialog:
+                progressDialog.setLabelText(self._formatRefinementProgress(
+                    numHeadPts=sampledHeadPts_trackerSpace.shape[0],
+                    progress=progress))
+
+        def onProgress_workerThread(progress: ICPProgress):
+            if cancelEvent.is_set():
+                raise _HeadPointRefinementCancelled()
+            loop.call_soon_threadsafe(onProgress_mainThread, progress)
+
+        startTime = time.perf_counter()
+        try:
+            extraTransf = await loop.run_in_executor(None, functools.partial(
+                estimateAligningTransform,
+                sampledHeadPts_MRISpace, meshHeadPts_MRISpace,
+                method='ICP',
+                weights=icpObservationWeights,
+                progressCallback=onProgress_workerThread))
+        except _HeadPointRefinementCancelled:
+            logger.info('Head point refinement cancelled by user')
+            return
+        finally:
+            self._closeRefinementProgressDialog(progressDialog)
+        duration = time.perf_counter() - startTime
+
+        await asyncio.sleep(0)  # let any queued progress callbacks run so latestProgress is up to date
+
+        if cancelEvent.is_set():
+            logger.info('Head point refinement cancelled by user after computation finished; discarding result')
+            return
+
+        logger.info(f'Extra transf from refining head points: {extraTransf}')
+
+        if self.session is not session \
+                or subReg.trackerToMRITransf is None \
+                or not np.array_equal(subReg.trackerToMRITransf, origTrackerToMRITransf) \
+                or not np.array_equal(np.asarray(subReg.sampledHeadPoints), sampledHeadPts_trackerSpace):
+            logger.warning('Registration or head points changed while refinement was running; discarding result')
+            self._showNonBlockingMessage(
+                icon=QtWidgets.QMessageBox.Icon.Warning,
+                title='Head point refinement discarded',
+                text='The registration or sampled head points changed while refinement was running, so the '
+                     'refinement result was discarded. Try refining again.')
+            return
+
+        newTrackerToMRITransf = concatenateTransforms([origTrackerToMRITransf, extraTransf])
+        subReg.trackerToMRITransf = newTrackerToMRITransf
+
+        summary = HeadPointRefinementSummary.compute(
+            headPts_trackerSpace=sampledHeadPts_trackerSpace,
+            origTrackerToMRITransf=origTrackerToMRITransf,
+            newTrackerToMRITransf=newTrackerToMRITransf,
+            skinSurf=session.headModel.skinSurf if session.headModel.skinSurfIsSet else None,
+            fiducials=subReg.fiducials.values(),
+            alignmentWeights=alignmentWeights,
+            duration=duration,
+            latestProgress=latestProgress)
+
+        self._showHeadPointRefinementSummary(summary)
+
+    @staticmethod
+    def _formatRefinementProgress(numHeadPts: int, progress: ICPProgress | None) -> str:
+        text = f'Refining registration with {numHeadPts} head points...'
+        if progress is not None:
+            if progress.stage == 'Iterating' and progress.iteration:
+                text += f'\nIteration {progress.iteration}'
+                if progress.residualStd is not None:
+                    text += f' (residual std: {progress.residualStd:.2f} mm)'
+            else:
+                text += f'\n{progress.stage}'
+        return text
+
+    def _createRefinementProgressDialog(self, numHeadPts: int, cancelEvent: threading.Event) -> QtWidgets.QProgressDialog:
+        dialog = QtWidgets.QProgressDialog(
+            self._formatRefinementProgress(numHeadPts=numHeadPts, progress=None),
+            'Cancel',
+            0, 0,  # min == max == 0 shows a busy indicator, since number of ICP iterations is not known in advance
+            self._wdgt)
+        dialog.setWindowTitle('Refining registration')
+        # block interaction with the rest of the window (e.g. re-aligning, editing head points) while running
+        dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumWidth(350)
+
+        def onCanceled():
+            logger.info('User requested cancellation of head point refinement')
+            cancelEvent.set()
+
+        dialog.canceled.connect(onCanceled)
+        dialog.show()
+        self._refinementProgressDialog = dialog
+        return dialog
+
+    def _closeRefinementProgressDialog(self, dialog: QtWidgets.QProgressDialog):
+        if self._refinementProgressDialog is dialog:
+            self._refinementProgressDialog = None
+        dialog.canceled.disconnect()  # closing would otherwise emit canceled
+        dialog.close()
+        dialog.deleteLater()
+
+    def _showNonBlockingMessage(self, icon: QtWidgets.QMessageBox.Icon, title: str, text: str,
+                                extraButtons: tp.Sequence[tuple[str, QtWidgets.QMessageBox.ButtonRole, tp.Callable[[], None]]] = ()
+                                ) -> QtWidgets.QMessageBox:
+        msgBox = QtWidgets.QMessageBox(icon, title, text, QtWidgets.QMessageBox.StandardButton.Ok, self._wdgt)
+        msgBox.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        msgBox.setWindowModality(QtCore.Qt.WindowModality.NonModal)
+        msgBox.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+
+        for btnText, btnRole, btnCallback in extraButtons:
+            btn = msgBox.addButton(btnText, btnRole)
+            btn.clicked.connect(lambda *_, cb=btnCallback: cb())
+
+        self._nonBlockingDialogs.append(msgBox)
+        msgBox.finished.connect(lambda *_: self._nonBlockingDialogs.remove(msgBox) if msgBox in self._nonBlockingDialogs else None)
+        msgBox.show()
+        return msgBox
+
+    def _showHeadPointRefinementSummary(self, summary: HeadPointRefinementSummary) -> QtWidgets.QMessageBox:
+        """
+        Show (non-blocking) dialog summarizing head point refinement results.
+
+        Note: tests may monkeypatch this to capture summary without showing a dialog.
+        """
+        logger.info(f'Head point refinement summary: '
+                    f'mean head pt displacement {summary.headPtDisplacements.mean():.2f} mm, '
+                    f'rotation {summary.rotationAngle:.2f} deg, '
+                    + (f'mean dist to skin {summary.distsToSkinBefore.mean():.2f} -> {summary.distsToSkinAfter.mean():.2f} mm, '
+                       if summary.distsToSkinBefore is not None else '')
+                    + f'fiducial errors {summary.fidErrorsBefore} -> {summary.fidErrorsAfter}')
+
+        return self._showNonBlockingMessage(
+            icon=QtWidgets.QMessageBox.Icon.Information,
+            title='Head point refinement results',
+            text=summary.toHTML(),
+            extraButtons=[('Revert refinement', QtWidgets.QMessageBox.ButtonRole.ResetRole,
+                           lambda: self._revertHeadPointRefinement(summary))])
+
+    def _revertHeadPointRefinement(self, summary: HeadPointRefinementSummary):
+        subReg = self.session.subjectRegistration
+        if subReg.trackerToMRITransf is None \
+                or not np.array_equal(subReg.trackerToMRITransf, summary.newTrackerToMRITransf):
+            logger.warning('Registration changed since refinement, not reverting')
+            self._showNonBlockingMessage(
+                icon=QtWidgets.QMessageBox.Icon.Warning,
+                title='Cannot revert refinement',
+                text='The registration has changed since this refinement, so it was not reverted.')
+            return
+
+        logger.info('Reverting head point refinement')
+        subReg.trackerToMRITransf = summary.origTrackerToMRITransf
 
     def _redraw(self, which: tp.Union[str, tp.List[str,...]]):
 
@@ -1564,6 +1896,14 @@ class SubjectRegistrationPanel(MainViewPanel):
                     self._actors.pop(actorKey)
 
         elif which == 'refineWithHeadPtsBtn':
+            if self._isRefiningWithHeadPoints:
+                self._refineWithHeadpointsBtn.setEnabled(False)
+                self._refineWithHeadpointsBtn.setText('Refining with head points...')
+                self._refineWithHeadpointsBtn.setToolTip('Refinement in progress')
+                return
+
+            self._refineWithHeadpointsBtn.setText('Refine with sampled head points')
+
             if len(self.session.subjectRegistration.sampledHeadPoints) > 4 \
                     and self.session.subjectRegistration.trackerToMRITransf is not None:
                 timeOfLastReg = self.session.subjectRegistration.timeOfLastRegistration

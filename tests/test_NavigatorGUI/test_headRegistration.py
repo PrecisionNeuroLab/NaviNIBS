@@ -5,13 +5,15 @@ import numpy as np
 import os
 import pyperclip
 import pytest
-from qtpy import QtCore
+from qtpy import QtCore, QtWidgets
 import shutil
+import threading
 
 from NaviNIBS.Navigator.GUI.NavigatorGUI import NavigatorGUI
-from NaviNIBS.Navigator.GUI.ViewPanels.SubjectRegistrationPanel import SubjectRegistrationPanel
+import NaviNIBS.Navigator.GUI.ViewPanels.SubjectRegistrationPanel as SubjectRegistrationPanelModule
+from NaviNIBS.Navigator.GUI.ViewPanels.SubjectRegistrationPanel import SubjectRegistrationPanel, HeadPointRefinementSummary
 from NaviNIBS.Navigator.Model.SubjectRegistration import Fiducial
-from NaviNIBS.util.Transforms import applyTransform, invertTransform, composeTransform, concatenateTransforms
+from NaviNIBS.util.Transforms import applyTransform, invertTransform, composeTransform, concatenateTransforms, ICPProgress
 from NaviNIBS.util.numpy import array_equalish
 from tests.test_NavigatorGUI import utils
 from tests.test_NavigatorGUI.utils import (
@@ -414,6 +416,36 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
         return True
     monkeypatch.setattr(SubjectRegistrationPanel, '_askWhetherTrackerMoved', fakeAskWhetherTrackerMoved)
 
+    # capture refinement summaries, only showing the real (non-blocking) dialog when requested (for screenshots)
+    refinementSummaries: list[HeadPointRefinementSummary] = []
+    summaryDialogs: list[QtWidgets.QMessageBox] = []
+    showRealSummaryDialog = False
+    origShowHeadPointRefinementSummary = SubjectRegistrationPanel._showHeadPointRefinementSummary
+    def fakeShowHeadPointRefinementSummary(self, summary):
+        refinementSummaries.append(summary)
+        if showRealSummaryDialog:
+            summaryDialogs.append(origShowHeadPointRefinementSummary(self, summary))
+    monkeypatch.setattr(SubjectRegistrationPanel, '_showHeadPointRefinementSummary', fakeShowHeadPointRefinementSummary)
+
+    # optionally pause the ICP worker thread at its first iteration, so the progress dialog can be screenshotted in
+    #  a consistent state
+    icpPauseRequested = False
+    icpPausedEvent = threading.Event()
+    icpResumeEvent = threading.Event()
+    origEstimateAligningTransform = SubjectRegistrationPanelModule.estimateAligningTransform
+    def pausableEstimateAligningTransform(*args, progressCallback=None, **kwargs):
+        if progressCallback is None or not icpPauseRequested:
+            return origEstimateAligningTransform(*args, progressCallback=progressCallback, **kwargs)
+
+        def pausingProgressCallback(progress: ICPProgress):
+            progressCallback(progress)
+            if progress.stage == 'Iterating' and progress.iteration == 1:
+                icpPausedEvent.set()
+                assert icpResumeEvent.wait(timeout=60.), 'Timed out waiting for test to resume ICP'
+
+        return origEstimateAligningTransform(*args, progressCallback=pausingProgressCallback, **kwargs)
+    monkeypatch.setattr(SubjectRegistrationPanelModule, 'estimateAligningTransform', pausableEstimateAligningTransform)
+
     sessionPath = utils.copySessionFolder(workingDir, 'InitialFiducialRegistration', 'HeadPointRefinement')
 
     # open session
@@ -461,13 +493,69 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
     navigatorGUI.subjectRegistrationPanel._refineWeightsField.editingFinished.emit()  # not emitted by programmatic changes
     await asyncio.sleep(1.)
 
-    logger.debug('Refining with head points')
-    navigatorGUI.subjectRegistrationPanel._refineWithHeadpointsBtn.click()
+    panel = navigatorGUI.subjectRegistrationPanel
 
-    if False:
-        # TODO: debug, delete
-        await asyncio.sleep(5.)
-        return
+    logger.debug('Starting then cancelling refinement with head points')
+    preRefinementTransf = navigatorGUI.session.subjectRegistration.trackerToMRITransf.copy()
+    panel._refineWithHeadpointsBtn.click()
+    await asyncio.sleep(0.2)
+    assert not panel._refineWithHeadpointsBtn.isEnabled(), 'Refine button should be disabled while refining'
+    assert panel._refinementProgressDialog is not None, 'Progress dialog should be shown while refining'
+    panel._refinementProgressDialog.canceled.emit()  # equivalent to clicking cancel
+    await panel._refinementTask
+    await asyncio.sleep(0.1)
+    assert panel._refinementProgressDialog is None
+    assert panel._refineWithHeadpointsBtn.isEnabled(), 'Refine button should be re-enabled after cancelling'
+    assert np.array_equal(navigatorGUI.session.subjectRegistration.trackerToMRITransf, preRefinementTransf), \
+        'Cancelled refinement should not change registration'
+    assert len(refinementSummaries) == 0
+
+    logger.debug('Refining with head points')
+    icpPauseRequested = True
+    showRealSummaryDialog = True
+    panel._refineWithHeadpointsBtn.click()
+    try:
+        while not icpPausedEvent.is_set():
+            assert not panel._refinementTask.done(), 'Refinement finished without pausing'
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.5)  # allow progress label update to be processed and painted
+        assert panel._refinementProgressDialog is not None
+        assert 'Iteration 1' in panel._refinementProgressDialog.labelText()
+        await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                                sessionPath=sessionPath,
+                                                screenshotName='HeadRegistration_HeadPointRefinementProgress',
+                                                screenshotsDataSourcePath=screenshotsDataSourcePath,
+                                                wdgt=panel._refinementProgressDialog)
+    finally:
+        icpResumeEvent.set()
+        icpPauseRequested = False
+    await panel._refinementTask
+
+    assert len(summaryDialogs) == 1
+    summaryDialog = summaryDialogs[0]
+    await asyncio.sleep(0.5)  # allow dialog to be painted
+    assert summaryDialog.isVisible()
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='HeadRegistration_HeadPointRefinementSummary',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath,
+                                            wdgt=summaryDialog)
+    summaryDialog.accept()
+    showRealSummaryDialog = False
+    await asyncio.sleep(0.2)
+    assert summaryDialog not in panel._nonBlockingDialogs
+
+    assert len(refinementSummaries) == 1
+    summary = refinementSummaries[0]
+    assert summary.numHeadPts == len(headPoints_trackerSpace)
+    assert np.array_equal(summary.origTrackerToMRITransf, preRefinementTransf)
+    assert np.array_equal(summary.newTrackerToMRITransf, navigatorGUI.session.subjectRegistration.trackerToMRITransf)
+    assert summary.distsToSkinAfter.mean() < summary.distsToSkinBefore.mean(), \
+        'Refinement should bring head points closer to skin'
+    assert summary.headPtDisplacements.mean() > 1., 'Expected refinement to correct for simulated offset'
+    assert len(summary.fidErrorsBefore) >= 3 and summary.fidErrorsBefore.keys() == summary.fidErrorsAfter.keys()
+    assert len(summary.toHTML()) > 0
+    assert panel._refineWithHeadpointsBtn.isEnabled(), 'Refine button should be re-enabled after refining'
 
     await asyncio.sleep(1.)
 
@@ -507,6 +595,8 @@ async def test_headPointRefinement(navigatorGUIWithoutSession: NavigatorGUI,
 
     # re-refining should produce approximately same refined transform
     navigatorGUI.subjectRegistrationPanel._refineWithHeadpointsBtn.click()
+    await navigatorGUI.subjectRegistrationPanel._refinementTask
+    assert len(refinementSummaries) == 2
 
     await asyncio.sleep(1.0)
 

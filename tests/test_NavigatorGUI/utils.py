@@ -176,6 +176,13 @@ async def captureAndCompareScreenshot(navigatorGUI: NavigatorGUI,
                                       wdgt: tp.Any | None = None):
     await raiseMainNavigatorGUI()
 
+    if wdgt is not None and wdgt.isWindow():
+        # raising main window may have deactivated a separate (e.g. non-modal dialog) window, so re-activate it
+        #  so that it doesn't appear inactive in the screenshot
+        wdgt.raise_()
+        wdgt.activateWindow()
+        await asyncio.sleep(0.3)
+
     ext = '.png'
     screenshotPath = os.path.join(sessionPath, screenshotName + ext)
     captureScreenshot(navigatorGUI, screenshotPath, wdgt=wdgt)
