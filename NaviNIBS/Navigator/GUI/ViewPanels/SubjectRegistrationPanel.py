@@ -902,6 +902,7 @@ class SubjectRegistrationPanel(MainViewPanel):
         self.session.subjectRegistration.sampledHeadPoints.sigAttribsChanged.connect(self._onHeadPointAttribsChanged)
         self.session.subjectRegistration.sigTrackerToMRITransfChanged.connect(lambda: self._redraw(which=[
             'initSampledFids', 'initHeadPts', 'initSubjectTracker', 'initPointer', 'pointerPosition', 'sampleBtns']))
+        self.session.tools.sigItemsChanged.connect(self._onToolsChanged)
         self._updateHeadPointsWeightsField()
 
         self._trackingStatusWdgt.session = self.session
@@ -913,6 +914,32 @@ class SubjectRegistrationPanel(MainViewPanel):
         self._pointerDistanceReadouts.session = self.session
 
         self._redraw(which='all')
+
+    _toolMeshAttribs: tp.ClassVar[frozenset[str]] = frozenset({
+        'toolStlFilepath', 'trackerStlFilepath', 'filepathsRelToKey', 'sessionPath',
+        'toolColor', 'trackerColor'})
+    _toolPositionAttribs: tp.ClassVar[frozenset[str]] = frozenset({
+        'toolToTrackerTransf', 'toolStlToToolTransf', 'trackerStlToTrackerTransf', 'trackerKey'})
+
+    def _onToolsChanged(self, toolKeys: list[str], attribs: tp.Optional[list[str]] = None):
+        if attribs is None or 'isActive' in attribs:
+            # tools added/removed/replaced or active roles changed; can't rely on matching keys
+            # against current subjectTracker/pointer (e.g. old tracker may no longer be active)
+            self._redraw(which=['initSubjectTracker', 'initPointer', 'sampleBtns'])
+            return
+
+        doReinitMesh = not self._toolMeshAttribs.isdisjoint(attribs)
+        doUpdatePosition = not self._toolPositionAttribs.isdisjoint(attribs)
+        if not (doReinitMesh or doUpdatePosition):
+            return
+
+        subjectTracker = self.session.tools.subjectTracker
+        if subjectTracker is not None and subjectTracker.key in toolKeys:
+            self._redraw(which='initSubjectTracker' if doReinitMesh else 'subjectTrackerPosition')
+
+        pointer = self.session.tools.pointer
+        if pointer is not None and pointer.key in toolKeys:
+            self._redraw(which='initPointer' if doReinitMesh else 'pointerPosition')
 
     def _onFiducialsChanged(self, fidKeys: list[str], attribs: tp.Optional[list[str]] = None):
         # TODO: pass fidKeys to redraw below to only redraw changed fiducials
@@ -1770,8 +1797,9 @@ class SubjectRegistrationPanel(MainViewPanel):
                 raise NotImplementedError()
 
         elif which == 'subjectTrackerPosition':
-            if not self.isVisible:
-                return  # don't do frequent updates when not even visible
+            # note: not skipped when panel is hidden, since this is only triggered by infrequent changes
+            # (registration, tool calibration) rather than live tracking updates, and nothing would
+            # re-apply a skipped update when the panel is later shown
 
             actorKey = 'subjectTracker'
             if actorKey not in self._actors:
