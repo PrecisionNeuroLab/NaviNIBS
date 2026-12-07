@@ -7,6 +7,7 @@ import typing as tp
 from NaviNIBS.Navigator.GUI.CollectionModels import CollectionTableModel, K, logger
 from NaviNIBS.Navigator.Model.SubjectRegistration import Fiducials, Fiducial
 from NaviNIBS.util import makeStrUnique
+from NaviNIBS.util.Transforms import applyTransform
 
 @attrs.define(slots=False)
 class RegistrationFiducialsTableModel(CollectionTableModel[str, Fiducials, Fiducial]):
@@ -27,7 +28,8 @@ class RegistrationFiducialsTableModel(CollectionTableModel[str, Fiducials, Fiduc
 
         self._derivedColumns = dict(
             plannedIsSet=self._getPlannedIsSet,
-            sampledIsSet=self._getSampledIsSet
+            sampledIsSet=self._getSampledIsSet,
+            fidError=self._getFidError,
         )
 
         self._editableColumnValidators = dict(
@@ -43,7 +45,8 @@ class RegistrationFiducialsTableModel(CollectionTableModel[str, Fiducials, Fiduc
             'key',
             'plannedIsSet',
             'sampledIsSet',
-            'alignmentWeight'
+            'alignmentWeight',
+            'fidError',
         ]
 
         self._decoratedColumns = [
@@ -55,7 +58,8 @@ class RegistrationFiducialsTableModel(CollectionTableModel[str, Fiducials, Fiduc
             key='Fiducial',
             plannedIsSet='Planned',
             sampledIsSet='Sampled',
-            alignmentWeight='Weight'
+            alignmentWeight='Weight',
+            fidError='Error (mm)',
         )
 
         self._editableColumns.extend(['key', 'alignmentWeight'])
@@ -63,13 +67,13 @@ class RegistrationFiducialsTableModel(CollectionTableModel[str, Fiducials, Fiduc
         self._collection.sigItemsAboutToChange.connect(self._onCollectionAboutToChange, priority=-2)
         self._collection.sigItemsChanged.connect(self._onCollectionChanged, priority=2)
 
-        # update icons when time of last registration changes
+        # update icons and errors when registration changes
         self._collection.registration.sigTrackerToMRITransfAboutToChange.connect(
             lambda *args: self._onCollectionAboutToChange(keys=self._collection.keys(),
-                                                          attrKeys=['sampledIsSet']))
+                                                          attrKeys=['sampledIsSet', 'fidError']))
         self._collection.registration.sigTrackerToMRITransfChanged.connect(
             lambda *args: self._onCollectionChanged(keys=self._collection.keys(),
-                                                   attrKeys=['sampledIsSet']))
+                                                   attrKeys=['sampledIsSet', 'fidError']))
 
         super().__attrs_post_init__()
 
@@ -102,6 +106,19 @@ class RegistrationFiducialsTableModel(CollectionTableModel[str, Fiducials, Fiduc
             return icon, ''
         else:
             return icon, f'{numPtsSampled}'  # show an indicator of how many points have been sampled
+
+    def _getFidError(self, fidKey: str) -> str:
+        """
+        Distance (in mm, MRI space) between planned fiducial and sampled fiducial transformed by current registration
+        """
+        fid = self._collection[fidKey]
+        registration = self._collection.registration
+        if fid.plannedCoord is None or fid.sampledCoord is None or registration is None \
+                or registration.trackerToMRITransf is None:
+            return ''
+        sampledCoord_MRISpace = applyTransform(registration.trackerToMRITransf, fid.sampledCoord, doCheck=False)
+        dist = np.linalg.norm(sampledCoord_MRISpace - fid.plannedCoord)
+        return f'{dist:.1f}'
 
     def _checkIfWeightValid(self, fidKey: str, oldVal: str, newVal: str) -> bool:
         if len(newVal) == 0:
