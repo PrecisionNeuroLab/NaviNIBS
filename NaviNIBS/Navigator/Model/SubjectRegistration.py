@@ -639,12 +639,41 @@ class SubjectRegistration:
         lpa = self.fiducials.get('LPA', None)
         rpa = self.fiducials.get('RPA', None)
         if lpa is not None and rpa is not None and lpa.plannedCoord is not None and rpa.plannedCoord is not None:
-            center = (lpa + rpa) / 2
+            center = (lpa.plannedCoord + rpa.plannedCoord) / 2
         else:
             logger.warning('Insufficient information for determining approximate header center')
             # TODO: implement more general method of estimating center, e.g. more variety of LPA/RPA naming, name-agnostic averaging, etc.
             center = None
         return center
+
+    @property
+    def approxHeadAxes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """
+        Approximate head center and anatomical axes in MRI space, estimated from planned NAS, LPA, and RPA fiducials.
+
+        Returns (center, anteriorDir, superiorDir), with directions as unit vectors, or None if any of the required
+        planned fiducials are missing.
+        """
+        coords = []
+        for key in ('NAS', 'LPA', 'RPA'):
+            fid = self.fiducials.get(key, None)
+            if fid is None or fid.plannedCoord is None:
+                return None
+            coords.append(np.asarray(fid.plannedCoord, dtype=np.float64))
+        nas, lpa, rpa = coords
+
+        center = (lpa + rpa) / 2
+        dirLR = rpa - lpa
+        dirPA = nas - center
+        dirDU = np.cross(dirLR, dirPA)
+        normDU = np.linalg.norm(dirDU)
+        if normDU == 0:
+            return None  # degenerate (colinear) fiducials
+        dirDU /= normDU
+        # orthogonalize anterior direction relative to superior direction
+        dirPA = dirPA - np.dot(dirPA, dirDU) * dirDU
+        dirPA /= np.linalg.norm(dirPA)
+        return center, dirPA, dirDU
 
     def asDict(self) -> tp.Dict[str, tp.Any]:
         d = dict()

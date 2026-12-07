@@ -82,6 +82,15 @@ class MiscSettings:
     in sec, don't report being off target until after staying off target for at least this long
     """
 
+    _doRotateViewToLatestHeadPt: bool = True
+    """
+    In head registration view, orbit camera to view head from side of most recently sampled head point
+    """
+    _doRotateViewToLatestDigitizedLoc: bool = True
+    """
+    In digitization view, orbit camera to view head from side of most recently digitized location
+    """
+
     sigAttribsChanged: Signal[list[str] | None] = attrs.field(init=False, factory=Signal)
     """
     Includes list of keys of attributes that changed, or None if any/all should be assumed to have changed.
@@ -134,6 +143,9 @@ class MiscSettings:
     isOffTargetWhenHorizAngleErrorExceeds = _settingProperty('isOffTargetWhenHorizAngleErrorExceeds')
     isOffTargetWhenZDistErrorExceeds = _settingProperty('isOffTargetWhenZDistErrorExceeds')
     isOffTargetMinTime = _settingProperty('isOffTargetMinTime')
+
+    doRotateViewToLatestHeadPt = _settingProperty('doRotateViewToLatestHeadPt')
+    doRotateViewToLatestDigitizedLoc = _settingProperty('doRotateViewToLatestDigitizedLoc')
 
     def resetOnTargetThresholdsToDefaults(self):
         """

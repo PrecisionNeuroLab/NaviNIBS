@@ -291,6 +291,14 @@ async def test_acquireHeadPoints(navigatorGUIWithoutSession: NavigatorGUI,
         # equivalent to clicking on sample head point button
         navigatorGUI.subjectRegistrationPanel._sampleHeadPtsBtn.click()
 
+    # camera should have rotated to view head from side of latest sampled head point
+    subReg = navigatorGUI.session.subjectRegistration
+    await utils.assertFollowSampleCameraBehavior(
+        followSampleCamera=navigatorGUI.subjectRegistrationPanel._followSampleCamera,
+        session=navigatorGUI.session,
+        settingKey='doRotateViewToLatestHeadPt',
+        latestPoint_MRISpace=applyTransform(subReg.trackerToMRITransf, np.asarray(subReg.sampledHeadPoints)[-1]))
+
     await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
                                             sessionPath=sessionPath,
                                             screenshotName='HeadRegistration_HeadPointAcquisition',

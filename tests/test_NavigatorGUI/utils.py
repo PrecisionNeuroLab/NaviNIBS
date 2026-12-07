@@ -284,3 +284,37 @@ def tracer(workingDir, sessionKey: str, doOpen: bool = True,
         if doOpen:
             import subprocess
             subprocess.run(f'vizviewer {tracePath}')
+
+
+async def assertFollowSampleCameraBehavior(followSampleCamera, session: Session, settingKey: str,
+                                           latestPoint_MRISpace: np.ndarray, maxAngle: float = 3.):
+    """
+    Check that camera was rotated to face the most recently sampled point, and that the panel checkbox
+    controls the corresponding (persistent) session setting and gates camera rotation.
+    """
+    from NaviNIBS.util.pyvista.CameraAnimation import angleBetween
+
+    animator = followSampleCamera.animator
+    if animator.task is not None:
+        await animator.task
+
+    assert getattr(session.miscSettings, settingKey) is True, 'Rotate-to-latest-sample should default to enabled'
+    assert followSampleCamera.checkbox.isChecked()
+
+    target = followSampleCamera.computeTargetCameraState(latestPoint_MRISpace)
+    current = animator.getCurrentState()
+    angle = angleBetween(current.offset, target.offset)
+    assert angle < maxAngle, f'Camera should face latest sampled point, but was off by {angle:.1f} deg'
+
+    # unchecking checkbox should update session setting and prevent further camera rotation
+    followSampleCamera.checkbox.setChecked(False)
+    assert getattr(session.miscSettings, settingKey) is False
+    assert settingKey in session.miscSettings.asDict()
+    otherPoint = 2 * target.focalPoint - np.asarray(latestPoint_MRISpace)  # opposite side of head
+    followSampleCamera.onPointSampled(otherPoint)
+    assert not animator.isAnimating
+    assert np.allclose(animator.getCurrentState().position, current.position)
+
+    # changing session setting directly should update checkbox
+    setattr(session.miscSettings, settingKey, True)
+    assert followSampleCamera.checkbox.isChecked()

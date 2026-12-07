@@ -18,6 +18,7 @@ from . import MainViewPanel
 from NaviNIBS.Devices.ToolPositionsClient import ToolPositionsClient
 from NaviNIBS.Navigator.GUI import headMeshDefaultKwargs, toolMeshDefaultKwargs
 from NaviNIBS.Navigator.GUI.Widgets.CollectionTableWidget import DigitizedLocationsTableWidget
+from NaviNIBS.Navigator.GUI.Widgets.FollowSampleCamera import FollowSampleCamera
 from NaviNIBS.Navigator.GUI.Widgets.TrackingStatusWidget import TrackingStatusWidget
 from NaviNIBS.Navigator.Model.Session import Session
 from NaviNIBS.Navigator.Model.DigitizedLocations import DigitizedLocation
@@ -50,6 +51,7 @@ class DigitizeLocationsPanel(MainViewPanel):
     _deleteLocationBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _newLocationFromPointerBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _plotter: DefaultBackgroundPlotter = attrs.field(init=False)
+    _followSampleCamera: FollowSampleCamera = attrs.field(init=False)
     _actors: tp.Dict[str, tp.Optional[Actor]] = attrs.field(init=False, factory=dict)
     _positionsClient: tp.Optional[ToolPositionsClient] = attrs.field(init=False, default=None)
     _tblWdgt: DigitizedLocationsTableWidget = attrs.field(init=False)
@@ -127,9 +129,21 @@ class DigitizeLocationsPanel(MainViewPanel):
         self._tblWdgt.sigSelectionChanged.connect(self._onSelectedLocationsChanged)
         samplesBox.layout().addWidget(self._tblWdgt.wdgt)
 
+        self._plotter = DefaultBackgroundPlotter()
+
+        self._followSampleCamera = FollowSampleCamera(
+            plotter=self._plotter,
+            settingKey='doRotateViewToLatestDigitizedLoc',
+            checkboxToolTip='After sampling a location, rotate the 3D view around the head to view the head '
+                            'from the side of the newly sampled location')
+        container = QtWidgets.QWidget()
+        container.setLayout(QtWidgets.QFormLayout())
+        container.layout().setContentsMargins(0, 0, 0, 0)
+        container.layout().addRow('Rotate view to latest sample', self._followSampleCamera.checkbox)
+        samplesBox.layout().addWidget(container)
+
         sidebar.layout().addStretch()
 
-        self._plotter = DefaultBackgroundPlotter()
         self._wdgt.layout().addWidget(self._plotter)
 
         asyncCreateTask(self._finishInitialization_async)
@@ -164,6 +178,8 @@ class DigitizeLocationsPanel(MainViewPanel):
 
         self._tblWdgt.session = self.session
         self._tblWdgt.currentRow = 0
+
+        self._followSampleCamera.session = self.session
 
         self._redraw(which='all')
 
@@ -263,6 +279,8 @@ class DigitizeLocationsPanel(MainViewPanel):
             self.session.digitizedLocations.addItem(loc)
         else:
             self.session.digitizedLocations[locKey].sampledCoord = pointerCoord_MRISpace
+
+        self._followSampleCamera.onPointSampled(pointerCoord_MRISpace)
 
         if True:
             currentRow = self._tblWdgt.currentRow

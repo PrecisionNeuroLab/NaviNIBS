@@ -28,6 +28,7 @@ from NaviNIBS.Navigator.GUI.Widgets.MRIViews import MRISliceView
 from NaviNIBS.Navigator.GUI.Widgets.SurfViews import Surf3DView
 from NaviNIBS.Navigator.GUI.Widgets.TrackingStatusWidget import TrackingStatusWidget
 from NaviNIBS.Navigator.GUI.Widgets.CollectionTableWidget import HeadPointsTableWidget, RegistrationFiducialsTableWidget
+from NaviNIBS.Navigator.GUI.Widgets.FollowSampleCamera import FollowSampleCamera
 from NaviNIBS.Navigator.Model.Session import Session
 from NaviNIBS.Navigator.Model.SubjectRegistration import Fiducial, HeadPoints
 from NaviNIBS.Navigator.Model.Tools import CoilTool, CalibrationPlate
@@ -534,6 +535,7 @@ class SubjectRegistrationPanel(MainViewPanel):
     _nonBlockingDialogs: list[QtWidgets.QMessageBox] = attrs.field(init=False, factory=list)
     """References to open non-blocking dialogs, to prevent them from being garbage collected"""
     _plotter: DefaultBackgroundPlotter = attrs.field(init=False)
+    _followSampleCamera: FollowSampleCamera = attrs.field(init=False)
     _actors: tp.Dict[str, tp.Optional[Actor]] = attrs.field(init=False, factory=dict)
     _pointerDistanceReadouts: _PointerDistanceReadouts = attrs.field(init=False)
 
@@ -677,6 +679,15 @@ class SubjectRegistrationPanel(MainViewPanel):
         self._showHeadPtDistToSkinCheckbox.stateChanged.connect(
             lambda *_: self._redraw(which='headPtsDistToSkin'))
         vizLayout.addRow('Show dist to skin', self._showHeadPtDistToSkinCheckbox)
+
+        # note: plotter is not created until later, so create camera follower before adding its checkbox here
+        self._plotter = DefaultBackgroundPlotter()
+        self._followSampleCamera = FollowSampleCamera(
+            plotter=self._plotter,
+            settingKey='doRotateViewToLatestHeadPt',
+            checkboxToolTip='After sampling a head point, rotate the 3D view around the head to view the head '
+                            'from the side of the newly sampled point')
+        vizLayout.addRow('Rotate view to latest pt', self._followSampleCamera.checkbox)
 
         self._showHeadPtsDensityCheckbox = QtWidgets.QCheckBox()
         self._showHeadPtsDensityCheckbox.setTristate(True)
@@ -870,8 +881,7 @@ class SubjectRegistrationPanel(MainViewPanel):
         )
         sidebar.layout().addWidget(self._pointerDistanceReadouts.wdgt)
 
-        self._plotter = DefaultBackgroundPlotter()
-        self._wdgt.layout().addWidget(self._plotter)
+        self._wdgt.layout().addWidget(self._plotter)  # (plotter was created above)
 
         asyncio.create_task(asyncTryAndRaiseDialogOnError(
             self._finishInitialization_async), 
@@ -912,6 +922,8 @@ class SubjectRegistrationPanel(MainViewPanel):
         self._headPtsTblWdgt.session = self.session
 
         self._pointerDistanceReadouts.session = self.session
+
+        self._followSampleCamera.session = self.session
 
         self._redraw(which='all')
 
@@ -1397,6 +1409,11 @@ class SubjectRegistrationPanel(MainViewPanel):
         logger.info(f'Sampled head pt relative to tracker: {pointerCoord_relToSubTracker}')
 
         self.session.subjectRegistration.sampledHeadPoints.append(pointerCoord_relToSubTracker)
+
+        trackerToMRITransf = self.session.subjectRegistration.trackerToMRITransf
+        if trackerToMRITransf is not None:
+            self._followSampleCamera.onPointSampled(
+                applyTransform(trackerToMRITransf, pointerCoord_relToSubTracker, doCheck=False))
 
     def _onClearHeadPtsBtnClicked(self):
         self.session.subjectRegistration.sampledHeadPoints.remove(self._headPtsTblWdgt.selectedCollectionItemKeys)

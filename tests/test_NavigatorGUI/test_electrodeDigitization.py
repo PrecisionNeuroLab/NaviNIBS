@@ -73,7 +73,7 @@ async def test_electrodeDigitization(navigatorGUIWithoutSession: NavigatorGUI,
 
     await asyncio.sleep(1.)
 
-    index = tw._model.index(tw.rowCount - 2, tw._model._columns.index('type'))
+    index = tw._model.index(tw.rowCount - 2, tw.model.columns.index('type'))
     tw._tableView.setCurrentIndex(index)
     tw._tableView.edit(index)
     wdgt = tw._tableView.indexWidget(index)
@@ -110,14 +110,14 @@ async def test_electrodeDigitization(navigatorGUIWithoutSession: NavigatorGUI,
 
         await asyncio.sleep(0.5)
 
-        index = tw._model.index(tw.rowCount - 2, tw._model._columns.index('key'))
+        index = tw._model.index(tw.rowCount - 2, tw.model.columns.index('key'))
         tw._tableView.setCurrentIndex(index)
         tw._tableView.edit(index)
         wdgt = tw._tableView.indexWidget(index)
         QtBot.keyClicks(wdgt, coordKey)
         QtBot.keyClick(wdgt, QtCore.Qt.Key.Key_Tab)
 
-        index = tw._model.index(tw.rowCount - 2, tw._model._columns.index('type'))
+        index = tw._model.index(tw.rowCount - 2, tw.model.columns.index('type'))
         tw._tableView.setCurrentIndex(index)
         tw._tableView.edit(index)
         wdgt = tw._tableView.indexWidget(index)
@@ -137,16 +137,23 @@ async def test_electrodeDigitization(navigatorGUIWithoutSession: NavigatorGUI,
                                                     screenshotsDataSourcePath=screenshotsDataSourcePath)
 
 
+    # camera should have rotated to view head from side of latest digitized location
+    await utils.assertFollowSampleCameraBehavior(
+        followSampleCamera=navigatorGUI.digitizeLocationsPanel._followSampleCamera,
+        session=navigatorGUI.session,
+        settingKey='doRotateViewToLatestDigitizedLoc',
+        latestPoint_MRISpace=list(eegCoordinates.values())[-1])
+
     # select a previous electrode to show highlighting
     index = tw._model.index(list(navigatorGUI.session.digitizedLocations.keys()).index('C3'),
-                            tw._model._columns.index('key'))
+                            tw.model.columns.index('key'))
     tw._tableView.setCurrentIndex(index)
 
     mode = QtCore.QItemSelectionModel.Select | QtCore.QItemSelectionModel.Rows
     i_start = list(navigatorGUI.session.digitizedLocations.keys()).index('Cz')
     tw._tableView.selectionModel().clearSelection()
     for i in range(i_start, i_start+5):
-        index = tw._model.index(i, tw._model._columns.index('key'))
+        index = tw._model.index(i, tw.model.columns.index('key'))
         tw._tableView.selectionModel().select(index, mode)
 
     await asyncio.sleep(0.5)
