@@ -7,8 +7,15 @@ import pyperclip
 import pytest
 import shutil
 
+import numpy as np
+from qtpy import QtWidgets
+from scipy.spatial.transform import Rotation
+
 from NaviNIBS.Navigator.GUI.NavigatorGUI import NavigatorGUI
-from NaviNIBS.Navigator.GUI.ViewPanels.ToolsPanel import CoilToolWidget
+from NaviNIBS.Navigator.GUI.EditWindows.ToolCalibrationWithPointerWindow import ToolCalibrationWithPointerWindow
+from NaviNIBS.Navigator.GUI.ViewPanels.ToolsPanel import CoilToolWidget, ToolWidget
+from NaviNIBS.util.ToolLandmarkCalibration import LandmarkAlignmentTarget, getStlToTrackerTransf
+from NaviNIBS.util.Transforms import applyTransform, composeTransform, concatenateTransforms, invertTransform
 from NaviNIBS.util.pyvista import RemotePlotterProxy
 from tests.test_NavigatorGUI import utils
 from tests.test_NavigatorGUI.utils import (
@@ -301,3 +308,202 @@ async def test_calibrateCoil(navigatorGUIWithoutSession: NavigatorGUI,
     ses = utils.assertSavedSessionIsValid(sessionPath)
 
 
+
+
+async def _waitFor(condition, timeout: float = 10., interval: float = 0.1):
+    t = 0.
+    while not condition():
+        if t > timeout:
+            raise TimeoutError('Timed out waiting for condition')
+        await asyncio.sleep(interval)
+        t += interval
+
+
+async def _sampleLandmarksWithSimulatedPointer(navigatorGUI: NavigatorGUI,
+                                               win: ToolCalibrationWithPointerWindow,
+                                               trueStlToTrackerTransf: np.ndarray):
+    """
+    For each landmark, move the simulated pointer so that its tip lands on the "true" physical location of the
+    landmark (as defined by trueStlToTrackerTransf), then sample.
+    """
+    session = navigatorGUI.session
+    pointer = session.tools.pointer
+    tool = win.toolToCalibrate
+    targetTrackerToCamera = win._positionsClient.getLatestTransf(tool.trackerKey)
+
+    for key, coord_stl in win.landmarks.items():
+        tip_tracker = applyTransform(trueStlToTrackerTransf, coord_stl)
+        pointerTrackerToCamera = concatenateTransforms([
+            invertTransform(pointer.toolToTrackerTransf),
+            composeTransform(np.eye(3), tip_tracker),
+            targetTrackerToCamera,
+        ])
+        await utils.setSimulatedToolPose(navigatorGUI, pointer.trackerKey, pointerTrackerToCamera)
+
+        def tipIsInPlace():
+            tip = win.getPointerTip_trackerSpace()
+            return tip is not None and np.linalg.norm(tip - tip_tracker) < 1e-3
+
+        await _waitFor(tipIsInPlace)
+
+        win.selectLandmark(key)
+        assert win.sampleSelectedLandmark()
+
+    assert set(win.samples.keys()) == set(win.landmarks.keys())
+
+
+@pytest.mark.asyncio
+@pytest.mark.order(after='test_calibrateCoil')
+async def test_calibrateWithPointer(navigatorGUIWithoutSession: NavigatorGUI,
+                                    workingDir: str,
+                                    screenshotsDataSourcePath: str,
+                                    simulatedPositionsPath1: str,
+                                    monkeypatch):
+    navigatorGUI = navigatorGUIWithoutSession
+
+    sessionPath = utils.copySessionFolder(workingDir, 'CalibrateCoil', 'CalibrateWithPointer')
+
+    # open session
+    navigatorGUI.manageSessionPanel.loadSession(sesFilepath=sessionPath)
+
+    await asyncio.sleep(1.)
+
+    await utils.importSimulatedPositionsSnapshot(navigatorGUI, simulatedPositionsPath1)
+
+    # equivalent to clicking on tab
+    navigatorGUI._activateView(navigatorGUI.toolsPanel.key)
+
+    await asyncio.sleep(5.)
+
+    # region align subject tracker mesh
+
+    navigatorGUI.toolsPanel._tblWdgt.currentCollectionItemKey = 'Subject'
+    await asyncio.sleep(2.)
+
+    subWdgt: ToolWidget = navigatorGUI.toolsPanel._toolWdgt
+    subTracker = navigatorGUI.session.tools['Subject']
+    origTrackerStlToTracker = subTracker.trackerStlToTrackerTransf.copy()
+
+    subWdgt._openCalibrationWithPointerWindow()
+    win = subWdgt._calibrationWindow
+    assert isinstance(win, ToolCalibrationWithPointerWindow)
+    await asyncio.wait_for(win._finishedAsyncInit.wait(), timeout=30.)
+
+    target = LandmarkAlignmentTarget.TRACKER_STL_TO_TRACKER
+    assert win.target is target
+
+    win.importLandmarks(dict(
+        A=np.asarray([0., 0., 0.]),
+        B=np.asarray([40., 0., 0.]),
+        C=np.asarray([0., 40., 0.]),
+        D=np.asarray([10., 10., 20.]),
+    ))
+    assert list(subTracker.trackerStlLandmarks.keys()) == ['A', 'B', 'C', 'D']
+
+    trueTransf = concatenateTransforms([
+        origTrackerStlToTracker,
+        composeTransform(Rotation.from_euler('xyz', [5., -10., 15.], degrees=True).as_matrix(),
+                         np.asarray([3., -2., 5.]))])
+
+    await _sampleLandmarksWithSimulatedPointer(navigatorGUI, win,
+                                               getStlToTrackerTransf(target, subTracker, trueTransf))
+
+    assert win.metricsCurrent is not None and win.metricsCurrent.rmsResidual > 1.
+
+    pending = win.fit()
+    assert pending is not None
+    assert np.allclose(pending, trueTransf, atol=1e-3)
+    assert win.metricsPending.maxResidual < 1e-2
+
+    await asyncio.sleep(1.)
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='CalibrateWithPointer_SubjectTrackerFit',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath,
+                                            wdgt=win.wdgt)
+
+    # closing with an unapplied fit prompts; cancelling keeps window open and doesn't apply
+    monkeypatch.setattr(QtWidgets.QMessageBox, 'question',
+                        lambda *args, **kwargs: QtWidgets.QMessageBox.Cancel)
+    win.wdgt.close()
+    await asyncio.sleep(0.5)
+    assert win.wdgt.isVisible()
+    assert np.allclose(subTracker.trackerStlToTrackerTransf, origTrackerStlToTracker)
+
+    # closing and choosing apply saves new transform
+    monkeypatch.setattr(QtWidgets.QMessageBox, 'question',
+                        lambda *args, **kwargs: QtWidgets.QMessageBox.Apply)
+    win.wdgt.close()
+    await asyncio.sleep(1.)
+    assert not win.wdgt.isVisible()
+    assert subWdgt._calibrationWindow is None
+    assert np.allclose(subTracker.trackerStlToTrackerTransf, trueTransf, atol=1e-3)
+
+    # endregion
+
+    # region calibrate coil with pointer
+
+    navigatorGUI.toolsPanel._tblWdgt.currentCollectionItemKey = 'Coil1'
+    await asyncio.sleep(2.)
+
+    coilWdgt: CoilToolWidget = navigatorGUI.toolsPanel._toolWdgt
+    assert isinstance(coilWdgt, CoilToolWidget)
+    coil = navigatorGUI.session.tools['Coil1']
+    origToolToTracker = coil.toolToTrackerTransf.copy()
+    origToolStlToTool = coil.toolStlToToolTransf.copy()
+    nHistoryBefore = len(coil.toolToTrackerTransfHistory)
+
+    coilWdgt._openCalibrationWithPointerWindow(initialTarget=LandmarkAlignmentTarget.TOOL_TO_TRACKER)
+    win = coilWdgt._calibrationWindow
+    assert isinstance(win, ToolCalibrationWithPointerWindow)
+    await asyncio.wait_for(win._finishedAsyncInit.wait(), timeout=30.)
+    target = LandmarkAlignmentTarget.TOOL_TO_TRACKER
+    assert win.target is target
+
+    for coord in ([30., 0., 0.], [-30., 0., 0.], [0., 40., 0.], [0., -20., 15.]):
+        win.addLandmark(np.asarray(coord))
+    assert len(coil.toolStlLandmarks) == 4
+
+    trueTransf = concatenateTransforms([
+        composeTransform(Rotation.from_euler('xyz', [-3., 2., 8.], degrees=True).as_matrix(),
+                         np.asarray([-1.5, 2., 4.])),
+        origToolToTracker])
+
+    await _sampleLandmarksWithSimulatedPointer(navigatorGUI, win,
+                                               getStlToTrackerTransf(target, coil, trueTransf))
+
+    pending = win.fit()
+    assert np.allclose(pending, trueTransf, atol=1e-3)
+
+    await asyncio.sleep(1.)
+    await utils.captureAndCompareScreenshot(navigatorGUI=navigatorGUI,
+                                            sessionPath=sessionPath,
+                                            screenshotName='CalibrateWithPointer_CoilFit',
+                                            screenshotsDataSourcePath=screenshotsDataSourcePath,
+                                            wdgt=win.wdgt)
+
+    # equivalent to clicking apply
+    win._applyBtn.click()
+    assert win.pendingNewTransf is None
+    assert np.allclose(coil.toolToTrackerTransf, trueTransf, atol=1e-3)
+    assert np.allclose(coil.toolStlToToolTransf, origToolStlToTool)  # unchanged
+    assert len(coil.toolToTrackerTransfHistory) == nHistoryBefore + 1
+    assert win.metricsCurrent.maxResidual < 1e-2
+
+    # closing without pending changes shouldn't prompt
+    def failIfPrompted(*args, **kwargs):
+        raise AssertionError('Should not prompt when no pending transform')
+    monkeypatch.setattr(QtWidgets.QMessageBox, 'question', failIfPrompted)
+    win.wdgt.close()
+    await asyncio.sleep(1.)
+    assert coilWdgt._calibrationWindow is None
+
+    # endregion
+
+    # equivalent to clicking save button
+    navigatorGUI.manageSessionPanel._onSaveSessionBtnClicked(checked=False)
+
+    ses = utils.assertSavedSessionIsValid(sessionPath)
+    assert list(ses.tools['Subject'].trackerStlLandmarks.keys()) == ['A', 'B', 'C', 'D']
+    assert len(ses.tools['Coil1'].toolStlLandmarks) == 4
+    assert np.allclose(ses.tools['Coil1'].toolToTrackerTransf, trueTransf, atol=1e-3)

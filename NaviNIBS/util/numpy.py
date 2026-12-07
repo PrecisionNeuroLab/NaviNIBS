@@ -27,6 +27,23 @@ def array_equalish(a: tp.Optional[np.ndarray], b: tp.Optional[np.ndarray], *args
     return np.allclose(a, b, *args, **kwargs)
 
 
+def dict_of_arrays_equalish(a: tp.Optional[dict[tp.Any, tp.Optional[np.ndarray]]],
+                            b: tp.Optional[dict[tp.Any, tp.Optional[np.ndarray]]],
+                            *args, **kwargs) -> bool:
+    """
+    Compare two dicts whose values are (optional) numpy arrays. Keys must match in the same order, and
+    each pair of values must be :func:`array_equalish`.
+    """
+    if a is None or b is None:
+        return a is None and b is None
+
+    if len(a) != len(b):
+        return False
+
+    return all(keyA == keyB and array_equalish(a[keyA], b[keyB], *args, **kwargs)
+               for keyA, keyB in zip(a, b))
+
+
 C = tp.TypeVar('C')
 
 

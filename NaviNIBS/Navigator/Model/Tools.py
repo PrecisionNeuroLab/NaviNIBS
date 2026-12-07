@@ -19,7 +19,7 @@ from typing import ClassVar
 from NaviNIBS.Devices import positionsServerHostname, positionsServerPubPort, positionsServerCmdPort
 from NaviNIBS.Navigator.Model.GenericCollection import GenericCollection, GenericCollectionDictItem
 from NaviNIBS.util.attrs import attrsAsDict
-from NaviNIBS.util.numpy import array_equalish, attrsWithNumpyAsDict, attrsWithNumpyFromDict
+from NaviNIBS.util.numpy import array_equalish, dict_of_arrays_equalish, attrsWithNumpyAsDict, attrsWithNumpyFromDict
 from NaviNIBS.util.Signaler import Signal
 
 
@@ -108,7 +108,23 @@ class Tool(GenericCollectionDictItem[str]):
     """
     _initialTrackerPoseRelativeTo: str = 'world'
 
-    _toolToTrackerTransfHistory: tp.Dict[str, tp.Optional[np.ndarray]] = attrs.field(factory=dict)
+    _toolToTrackerTransfHistory: tp.Dict[str, tp.Optional[np.ndarray]] = attrs.field(
+        factory=dict, eq=attrs.cmp_using(eq=dict_of_arrays_equalish))
+
+    _toolStlLandmarks: tp.Dict[str, np.ndarray] = attrs.field(
+        factory=dict, eq=attrs.cmp_using(eq=dict_of_arrays_equalish))
+    """
+    Named known points on the tool mesh, in the coordinate space of the raw tool mesh file (i.e. before
+    applying ``toolStlToToolTransf``). Can be used to calibrate tool position by pointing to the
+    corresponding physical locations with a tracked pointer.
+    """
+    _trackerStlLandmarks: tp.Dict[str, np.ndarray] = attrs.field(
+        factory=dict, eq=attrs.cmp_using(eq=dict_of_arrays_equalish))
+    """
+    Named known points on the tracker mesh, in the coordinate space of the raw tracker mesh file (i.e. before
+    applying ``trackerStlToTrackerTransf``). Can be used to align the tracker mesh with the reported tracker pose
+    by pointing to the corresponding physical locations with a tracked pointer.
+    """
 
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
@@ -396,6 +412,90 @@ class Tool(GenericCollectionDictItem[str]):
         return self._toolToTrackerTransfHistory
 
     @property
+    def toolStlLandmarks(self) -> dict[str, np.ndarray]:
+        """
+        Copy of named landmarks in raw tool mesh coordinates. Use :meth:`setStlLandmark` etc. to modify.
+        """
+        return {key: val.copy() for key, val in self._toolStlLandmarks.items()}
+
+    @property
+    def trackerStlLandmarks(self) -> dict[str, np.ndarray]:
+        """
+        Copy of named landmarks in raw tracker mesh coordinates. Use :meth:`setStlLandmark` etc. to modify.
+        """
+        return {key: val.copy() for key, val in self._trackerStlLandmarks.items()}
+
+    def getStlLandmarks(self, mesh: tp.Literal['tool', 'tracker']) -> dict[str, np.ndarray]:
+        return self.toolStlLandmarks if mesh == 'tool' else self.trackerStlLandmarks
+
+    def _getStlLandmarksRef(self, mesh: tp.Literal['tool', 'tracker']) -> tuple[dict[str, np.ndarray], str]:
+        match mesh:
+            case 'tool':
+                return self._toolStlLandmarks, 'toolStlLandmarks'
+            case 'tracker':
+                return self._trackerStlLandmarks, 'trackerStlLandmarks'
+            case _:
+                raise ValueError(f'Unexpected mesh: {mesh}')
+
+    @staticmethod
+    def _validateLandmarkCoord(coord: tp.Sequence[float] | np.ndarray) -> np.ndarray:
+        coord = np.asarray(coord, dtype=np.float64).copy()
+        if coord.shape != (3,):
+            raise ValueError(f'Landmark coordinate must have shape (3,), got {coord.shape}')
+        return coord
+
+    def setStlLandmark(self, mesh: tp.Literal['tool', 'tracker'], key: str, coord: tp.Sequence[float] | np.ndarray):
+        """
+        Add a new landmark or update the coordinate of an existing landmark (in raw mesh coordinates).
+        """
+        landmarks, attrName = self._getStlLandmarksRef(mesh)
+        coord = self._validateLandmarkCoord(coord)
+        if key in landmarks and array_equalish(landmarks[key], coord):
+            return
+        self.sigItemAboutToChange.emit(self.key, [attrName])
+        landmarks[key] = coord
+        self.sigItemChanged.emit(self.key, [attrName])
+
+    def deleteStlLandmark(self, mesh: tp.Literal['tool', 'tracker'], key: str):
+        landmarks, attrName = self._getStlLandmarksRef(mesh)
+        if key not in landmarks:
+            raise KeyError(key)
+        self.sigItemAboutToChange.emit(self.key, [attrName])
+        del landmarks[key]
+        self.sigItemChanged.emit(self.key, [attrName])
+
+    def renameStlLandmark(self, mesh: tp.Literal['tool', 'tracker'], oldKey: str, newKey: str):
+        """
+        Rename a landmark, preserving its position in the (ordered) landmark dict.
+        """
+        landmarks, attrName = self._getStlLandmarksRef(mesh)
+        if oldKey == newKey:
+            return
+        if oldKey not in landmarks:
+            raise KeyError(oldKey)
+        if newKey in landmarks:
+            raise KeyError(f'Landmark {newKey} already exists')
+        self.sigItemAboutToChange.emit(self.key, [attrName])
+        newLandmarks = {(newKey if key == oldKey else key): val for key, val in landmarks.items()}
+        landmarks.clear()
+        landmarks.update(newLandmarks)
+        self.sigItemChanged.emit(self.key, [attrName])
+
+    def setStlLandmarks(self, mesh: tp.Literal['tool', 'tracker'],
+                        newLandmarks: dict[str, tp.Sequence[float] | np.ndarray]):
+        """
+        Replace all landmarks for the specified mesh.
+        """
+        landmarks, attrName = self._getStlLandmarksRef(mesh)
+        newLandmarks = {key: self._validateLandmarkCoord(val) for key, val in newLandmarks.items()}
+        if dict_of_arrays_equalish(landmarks, newLandmarks):
+            return
+        self.sigItemAboutToChange.emit(self.key, [attrName])
+        landmarks.clear()
+        landmarks.update(newLandmarks)
+        self.sigItemChanged.emit(self.key, [attrName])
+
+    @property
     def trackerSurf(self):
         if self._trackerStlFilepath is not None and self._trackerSurf is None:
             logger.info('Loading tracker mesh from {}'.format(self.trackerStlFilepath))
@@ -444,15 +544,19 @@ class Tool(GenericCollectionDictItem[str]):
         d = attrsWithNumpyAsDict(self,
                                  npFields=npFields,
                                  eqs=dict(
-                                     toolToTrackerTransfHistory=lambda a, b: len(a) == len(b) and
-                                                                             ((keyA == keyB and
-                                                                               array_equalish(a[keyA], b[keyB]))
-                                                                              for keyA, keyB in zip(a, b))))
+                                     toolToTrackerTransfHistory=dict_of_arrays_equalish,
+                                     toolStlLandmarks=dict_of_arrays_equalish,
+                                     trackerStlLandmarks=dict_of_arrays_equalish,
+                                 ))
 
         if 'toolToTrackerTransfHistory' in d:
             d['toolToTrackerTransfHistory'] = [dict(time=key,
                                                     toolToTrackerTransf=val.tolist() if val is not None else None)
                                                for key, val in d['toolToTrackerTransfHistory'].items()]
+
+        for landmarksKey in ('toolStlLandmarks', 'trackerStlLandmarks'):
+            if landmarksKey in d:
+                d[landmarksKey] = {key: np.asarray(val).tolist() for key, val in d[landmarksKey].items()}
 
         for key in ('installPath', 'sessionPath'):
             d.pop(key, None)
@@ -477,6 +581,10 @@ class Tool(GenericCollectionDictItem[str]):
 
             d['toolToTrackerTransfHistory'] = convertHistoryListToDict(
                 d['toolToTrackerTransfHistory'], 'toolToTrackerTransf', convertTransf)
+
+        for landmarksKey in ('toolStlLandmarks', 'trackerStlLandmarks'):
+            if landmarksKey in d:
+                d[landmarksKey] = {key: np.asarray(val, dtype=np.float64) for key, val in d[landmarksKey].items()}
 
         npFields = ('toolToTrackerTransf', 'toolStlToToolTransf', 'trackerStlToTrackerTransf', 'initialTrackerPose')
 

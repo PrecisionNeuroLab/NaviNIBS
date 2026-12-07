@@ -378,10 +378,5 @@ class CoilCalibrationWithPlateWindow(ToolCalibrationWindow):
         self._plotter.render()
 
 
-@attrs.define
-class CoilCalibrationWithPointerWindow(ToolCalibrationWindow):
-    """
-    Calibrate a coil by pointing to known locations on the coil with pointer
-    """
-    def __attrs_post_init__(self):
-        raise NotImplementedError  # TODO
+# note: for calibrating a coil by pointing to known locations on the coil with the pointer, see
+# ToolCalibrationWithPointerWindow

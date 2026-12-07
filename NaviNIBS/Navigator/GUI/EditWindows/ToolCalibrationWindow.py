@@ -11,6 +11,22 @@ from NaviNIBS.util.Signaler import Signal
 logger = logging.getLogger(__name__)
 
 
+class _DialogWithCloseHook(QtWidgets.QDialog):
+    """
+    QDialog that calls an optional hook before closing (via accept, reject, Esc, or window close button), allowing
+    the close to be cancelled.
+    """
+    def __init__(self, *args, confirmClose: tp.Callable[[int], bool] | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._confirmClose = confirmClose
+
+    def done(self, result: int):
+        if self._confirmClose is not None and not self._confirmClose(result):
+            return  # close cancelled
+        super().done(result)
+        # note: QDialog's default closeEvent calls reject() -> done(), so window close button also uses hook
+
+
 @attrs.define
 class ToolCalibrationWindow:
     """
@@ -30,7 +46,7 @@ class ToolCalibrationWindow:
         self._positionsClient = ToolPositionsClient()
         self._positionsClient.sigLatestPositionsChanged.connect(self._onLatestPositionsChanged)
 
-        self._wdgt = QtWidgets.QDialog(self._parent)
+        self._wdgt = _DialogWithCloseHook(self._parent, confirmClose=self._confirmClose)
         self._wdgt.setModal(True)
 
         self._wdgt.setWindowTitle('{} calibration'.format(self._toolKeyToCalibrate))
@@ -38,6 +54,13 @@ class ToolCalibrationWindow:
         self._wdgt.setWindowModality(QtGui.Qt.WindowModal)
 
         self._wdgt.finished.connect(self._onDlgFinished)
+
+    def _confirmClose(self, result: int) -> bool:
+        """
+        Called before the dialog closes. Subclasses can override to e.g. prompt about unsaved changes. Return False
+        to cancel closing.
+        """
+        return True
 
     def _onDlgFinished(self, result: int):
         self._positionsClient.stopReceivingPositions()

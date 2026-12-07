@@ -22,6 +22,8 @@ from NaviNIBS.Devices.ToolPositionsClient import ToolPositionsClient, Timestampe
 from NaviNIBS.Navigator.GUI import toolMeshDefaultKwargs
 from NaviNIBS.Navigator.GUI.EditWindows.CoilCalibrationWindow import CoilCalibrationWithPlateWindow
 from NaviNIBS.Navigator.GUI.EditWindows.PointerCalibrationWindow import PointerCalibrationWindow
+from NaviNIBS.Navigator.GUI.EditWindows.ToolCalibrationWindow import ToolCalibrationWindow
+from NaviNIBS.Navigator.GUI.EditWindows.ToolCalibrationWithPointerWindow import ToolCalibrationWithPointerWindow
 from NaviNIBS.Navigator.GUI.Widgets.TrackingStatusWidget import TrackingStatusWidget
 from NaviNIBS.Navigator.GUI.Widgets.CollectionTableWidget import ToolsTableWidget
 from NaviNIBS.Navigator.Model.Session import Session, Tools, Tool, CoilTool, Pointer
@@ -31,6 +33,7 @@ if tp.TYPE_CHECKING:
     from NaviNIBS.util.pyvista import Actor
 from NaviNIBS.util.pyvista import setActorUserTransform, RemotePlotterProxy
 from NaviNIBS.util.Signaler import Signal
+from NaviNIBS.util.ToolLandmarkCalibration import LandmarkAlignmentTarget
 from NaviNIBS.util.Transforms import transformToString, stringToTransform, concatenateTransforms, invertTransform
 from NaviNIBS.util.GUI.Icons import getIcon
 from NaviNIBS.util.GUI.QFileSelectWidget import QFileSelectWidget
@@ -74,6 +77,10 @@ class ToolWidget(QueuedRedrawMixin):
 
     _toolSpaceActors: dict[str, Actor] = attrs.field(init=False, factory=dict)
     _trackerSpaceActors: dict[str, Actor] = attrs.field(init=False, factory=dict)
+
+    _calibrationWindow: ToolCalibrationWindow | None = attrs.field(init=False, default=None)
+
+    _doShowAlignWithPointerBtn: tp.ClassVar[bool] = True
 
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
@@ -186,6 +193,13 @@ class ToolWidget(QueuedRedrawMixin):
         wdgt.layout().setContentsMargins(2, 2, 2, 2)
         transformsContainer.layout().addWidget(wdgt)
 
+        if self._doShowAlignWithPointerBtn:
+            btn = QtWidgets.QPushButton('Align meshes with pointer...')
+            btn.setToolTip('Define known points on the tracker / tool mesh and point to them with the pointer to align '
+                           'mesh visualizations (or calibrate the tool)')
+            self._formLayout.addRow('', btn)
+            btn.clicked.connect(lambda _: self._openCalibrationWithPointerWindow())
+
         self._asyncInitTask = asyncCreateTask(self._finishInitialization_async)
 
         QtCore.QTimer.singleShot(0, lambda: self._onToolChanged(self._tool.key, attribsChanged=None))
@@ -273,6 +287,8 @@ class ToolWidget(QueuedRedrawMixin):
                         color=self._trackerSpacePlotter.palette().color(QtGui.QPalette.Text).name(),
                         **defaultGridKwargs)
 
+            self._redrawLandmarks('tool')
+
             with self._toolSpacePlotter.allowNonblockingCalls():
                 self._toolSpacePlotter.reset_camera()
 
@@ -329,15 +345,78 @@ class ToolWidget(QueuedRedrawMixin):
                                 color=self._toolSpacePlotter.palette().color(QtGui.QPalette.Text).name(),
                                 **defaultGridKwargs)
 
+            self._redrawLandmarks('tracker')
+
             with self._trackerSpacePlotter.allowNonblockingCalls():
                 self._trackerSpacePlotter.reset_camera()
 
         else:
             raise NotImplementedError(f'Unexpected which: {which!r}')
 
+    def _redrawLandmarks(self, meshKey: str):
+        """
+        Show any landmarks defined on the tool or tracker mesh in both tool-space and tracker-space plotters
+        """
+        actorKey = f'{meshKey}Landmarks'
+        for plotter, actors in ((self._toolSpacePlotter, self._toolSpaceActors),
+                                (self._trackerSpacePlotter, self._trackerSpaceActors)):
+            if actorKey in actors:
+                with plotter.allowNonblockingCalls():
+                    plotter.remove_actor(actors.pop(actorKey), reset_camera=False, render=False)
+
+        landmarks = self._tool.getStlLandmarks(meshKey)
+        if len(landmarks) == 0:
+            return
+        pts = np.asarray(list(landmarks.values()))
+
+        toolToTracker = self._tool.toolToTrackerTransf
+        if meshKey == 'tool':
+            toToolSpace = self._tool.toolStlToToolTransf
+            toTrackerSpace = None if toolToTracker is None else concatenateTransforms([toToolSpace, toolToTracker])
+        else:
+            toTrackerSpace = self._tool.trackerStlToTrackerTransf
+            toToolSpace = None if toolToTracker is None else concatenateTransforms([toTrackerSpace, invertTransform(toolToTracker)])
+
+        for plotter, actors, transf in ((self._toolSpacePlotter, self._toolSpaceActors, toToolSpace),
+                                        (self._trackerSpacePlotter, self._trackerSpaceActors, toTrackerSpace)):
+            if transf is None:
+                continue
+            actor = plotter.add_points(
+                pts,
+                name=actorKey,
+                color='#3366ff',
+                point_size=10,
+                render_points_as_spheres=True,
+                reset_camera=False,
+                render=False,
+            )
+            actors[actorKey] = actor
+            with plotter.allowNonblockingCalls():
+                setActorUserTransform(actor, transf)
+                plotter.render()
+
     @property
     def wdgt(self):
         return self._wdgt
+
+    def _openCalibrationWindow(self, WindowCls: tp.Type[ToolCalibrationWindow], **kwargs):
+        assert self._calibrationWindow is None
+        self._calibrationWindow = WindowCls(
+            parent=self._wdgt,
+            toolKeyToCalibrate=self._tool.key,
+            session=self._session,
+            **kwargs
+        )
+        self._calibrationWindow.sigFinished.connect(self._onCalibrationWindowFinished)
+        self._calibrationWindow.show()
+
+    def _openCalibrationWithPointerWindow(self, initialTarget: LandmarkAlignmentTarget | None = None):
+        self._openCalibrationWindow(ToolCalibrationWithPointerWindow, initialTarget=initialTarget)
+
+    def _onCalibrationWindowFinished(self, *args):
+        assert self._calibrationWindow is not None
+        self._calibrationWindow.sigFinished.disconnect(self._onCalibrationWindowFinished)
+        self._calibrationWindow = None
 
     def _onKeyEdited(self):
         self._tool.key = self._key.text()
@@ -432,6 +511,10 @@ class ToolWidget(QueuedRedrawMixin):
         if attribsChanged is None or 'toolToTrackerTransf' in attribsChanged:
             self._toolToTrackerTransf.transform = self._tool.toolToTrackerTransf
             toRedraw |= {'tracker', 'tool'}
+        if attribsChanged is None or 'toolStlLandmarks' in attribsChanged:
+            toRedraw.add('tool')
+        if attribsChanged is None or 'trackerStlLandmarks' in attribsChanged:
+            toRedraw.add('tracker')
 
         if attribsChanged is None:
             self._queueRedraw(which='all')
@@ -482,8 +565,6 @@ class CoilToolWidget(ToolWidget):
 
     _lastCalibratedAtLabel: QtWidgets.QLabel = attrs.field(init=False)
 
-    _calibrationWindow: CoilCalibrationWithPlateWindow | None = attrs.field(init=False, default=None)
-
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
 
@@ -491,10 +572,16 @@ class CoilToolWidget(ToolWidget):
         self._formLayout.addRow('Last calibrated at', self._lastCalibratedAtLabel)
         self._updateLastCalibratedAt()
 
-        btn = QtWidgets.QPushButton('Calibrate coil...')
+        btn = QtWidgets.QPushButton('Calibrate coil with plate...')
         self._calibrateCoilBtn = btn
         self._formLayout.addRow('', btn)
         btn.clicked.connect(lambda _: self._calibrate())
+
+        btn = QtWidgets.QPushButton('Calibrate coil with pointer...')
+        btn.setToolTip('Define known points on the coil mesh and point to them with the pointer to calibrate')
+        self._formLayout.addRow('', btn)
+        btn.clicked.connect(lambda _: self._openCalibrationWithPointerWindow(
+            initialTarget=LandmarkAlignmentTarget.TOOL_TO_TRACKER))
 
     def _updateLastCalibratedAt(self):
         historyTimes = [datetime.strptime(x, '%y%m%d%H%M%S.%f') for x in self._tool.toolToTrackerTransfHistory.keys()]
@@ -505,19 +592,7 @@ class CoilToolWidget(ToolWidget):
             self._lastCalibratedAtLabel.setText(lastCalibratedAt.strftime('%Y-%m-%d %H:%M:%S'))
 
     def _calibrate(self):
-        assert self._calibrationWindow is None
-        self._calibrationWindow = CoilCalibrationWithPlateWindow(
-            parent=self._wdgt,
-            toolKeyToCalibrate=self._tool.key,
-            session=self._session
-        )
-        self._calibrationWindow.sigFinished.connect(self._onCalibrationWindowFinished)
-        self._calibrationWindow.show()
-
-    def _onCalibrationWindowFinished(self, *args):
-        assert self._calibrationWindow is not None
-        self._calibrationWindow.sigFinished.disconnect(self._onCalibrationWindowFinished)
-        self._calibrationWindow = None
+        self._openCalibrationWindow(CoilCalibrationWithPlateWindow)
 
     def _onToolChanged(self, toolKey: str, attribsChanged: list[str] | None = None):
         if self._isClosed:
@@ -530,7 +605,7 @@ class CoilToolWidget(ToolWidget):
 class PointerToolWidget(ToolWidget):
     _tool: Pointer
 
-    _calibrationWindow: CoilCalibrationWithPlateWindow | PointerCalibrationWindow | None = attrs.field(init=False, default=None)
+    _doShowAlignWithPointerBtn: tp.ClassVar[bool] = False  # pointer can't point to itself
 
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
@@ -545,29 +620,10 @@ class PointerToolWidget(ToolWidget):
 
     def _calibrateWithPlate(self):
         # TODO: add extra arg to specify that pointer will be rotated 90 deg (tangential to calibration plate instead of perpendicular)
-        assert self._calibrationWindow is None
-        self._calibrationWindow = CoilCalibrationWithPlateWindow(
-            parent=self._wdgt,
-            toolKeyToCalibrate=self._tool.key,
-            session=self._session
-        )
-        self._calibrationWindow.sigFinished.connect(self._onCalibrationWindowFinished)
-        self._calibrationWindow.show()
+        self._openCalibrationWindow(CoilCalibrationWithPlateWindow)
 
     def _calibrateByEndpoint(self):
-        assert self._calibrationWindow is None
-        self._calibrationWindow = PointerCalibrationWindow(
-            parent=self._wdgt,
-            toolKeyToCalibrate=self._tool.key,
-            session=self._session
-        )
-        self._calibrationWindow.sigFinished.connect(self._onCalibrationWindowFinished)
-        self._calibrationWindow.show()
-
-    def _onCalibrationWindowFinished(self, *args):
-        assert self._calibrationWindow is not None
-        self._calibrationWindow.sigFinished.disconnect(self._onCalibrationWindowFinished)
-        self._calibrationWindow = None
+        self._openCalibrationWindow(PointerCalibrationWindow)
 
 
 @attrs.define
