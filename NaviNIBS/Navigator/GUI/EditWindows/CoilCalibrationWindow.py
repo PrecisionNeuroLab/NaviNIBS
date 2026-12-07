@@ -45,6 +45,7 @@ class CoilCalibrationWithPlateWindow(ToolCalibrationWindow):
 
     _calibrateBtn: QtWidgets.QPushButton = attrs.field(init=False)
     _revertBtn: QtWidgets.QPushButton = attrs.field(init=False)
+    _extraControlsContainer: QtWidgets.QWidget = attrs.field(init=False)
 
     _finishedAsyncInit: asyncio.Event = attrs.field(init=False, factory=asyncio.Event)
 
@@ -99,6 +100,14 @@ class CoilCalibrationWithPlateWindow(ToolCalibrationWindow):
         btnContainer.layout().addWidget(btn)
         self._revertBtn = btn
 
+        # container for optional extra controls (e.g. added by addons via addExtraControlsWidget)
+        self._extraControlsContainer = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._extraControlsContainer.setLayout(layout)
+        self._extraControlsContainer.setVisible(False)
+        splitRight.layout().addWidget(self._extraControlsContainer)
+
         # TODO: add error metrics (distance from previous calibration) for checking if need to recalibrate
 
         self.sigFinished.connect(self._onDialogFinished)
@@ -106,6 +115,14 @@ class CoilCalibrationWithPlateWindow(ToolCalibrationWindow):
         self._wdgt.resize(QtCore.QSize(900, 700))
 
         asyncCreateTask(self._finishInitialization_async)
+
+    def addExtraControlsWidget(self, wdgt: QtWidgets.QWidget):
+        """
+        Add an extra widget below the main calibration buttons. Intended for addons (e.g. via
+        ToolsPanel.registerCalibrationWindowHook) to make related controls accessible without closing this modal dialog.
+        """
+        self._extraControlsContainer.layout().addWidget(wdgt)
+        self._extraControlsContainer.setVisible(True)
 
     async def _finishInitialization_async(self):
 

@@ -50,6 +50,9 @@ from NaviNIBS.util.pyvista.plotting import BackgroundPlotter
 logger = logging.getLogger(__name__)
 
 
+CalibrationWindowHook = tp.Callable[[ToolCalibrationWindow], None]
+
+
 @attrs.define(kw_only=True)
 class ToolWidget(QueuedRedrawMixin):
     _tool: Tool
@@ -79,6 +82,11 @@ class ToolWidget(QueuedRedrawMixin):
     _trackerSpaceActors: dict[str, Actor] = attrs.field(init=False, factory=dict)
 
     _calibrationWindow: ToolCalibrationWindow | None = attrs.field(init=False, default=None)
+    _calibrationWindowHooks: dict[str, CalibrationWindowHook] = attrs.field(factory=dict, repr=False)
+    """
+    Hooks called with each newly created calibration window (before it is shown). Typically shared by reference with
+    the parent ToolsPanel; see ToolsPanel.registerCalibrationWindowHook.
+    """
 
     _doShowAlignWithPointerBtn: tp.ClassVar[bool] = True
 
@@ -408,6 +416,11 @@ class ToolWidget(QueuedRedrawMixin):
             **kwargs
         )
         self._calibrationWindow.sigFinished.connect(self._onCalibrationWindowFinished)
+        for hookKey, hook in self._calibrationWindowHooks.items():
+            try:
+                hook(self._calibrationWindow)
+            except Exception as e:
+                logger.exception(f'Error in calibration window hook {hookKey}: {e}')
         self._calibrationWindow.show()
 
     def _openCalibrationWithPointerWindow(self, initialTarget: LandmarkAlignmentTarget | None = None):
@@ -641,9 +654,25 @@ class ToolsPanel(MainViewPanel):
     _isUpdatingSelectedTool: bool = attrs.field(init=False, default=False)
     _pendingSelectedToolUpdate: bool = attrs.field(init=False, default=False)
     _wdgts: tp.Dict[str, QtWidgets.QWidget] = attrs.field(init=False, factory=dict)
+    _calibrationWindowHooks: dict[str, CalibrationWindowHook] = attrs.field(init=False, factory=dict)
 
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
+
+    def registerCalibrationWindowHook(self, key: str, hook: CalibrationWindowHook):
+        """
+        Register a hook to be called with each newly created tool calibration window, before it is shown. Allows
+        addons to customize calibration windows (e.g. adding extra controls via
+        CoilCalibrationWithPlateWindow.addExtraControlsWidget). Hooks should check the window type and tool being
+        calibrated to decide whether to do anything.
+
+        Can be called before the panel is initialized. Only affects windows opened after registration.
+        """
+        assert key not in self._calibrationWindowHooks
+        self._calibrationWindowHooks[key] = hook
+
+    def unregisterCalibrationWindowHook(self, key: str):
+        self._calibrationWindowHooks.pop(key)
 
     def canBeEnabled(self) -> tuple[bool, str | None]:
         if self.session is None:
@@ -854,6 +883,7 @@ class ToolsPanel(MainViewPanel):
             session=self.session,
             toolSpacePlotter=self._toolSpacePlotter,
             trackerSpacePlotter=self._trackerSpacePlotter,
+            calibrationWindowHooks=self._calibrationWindowHooks,  # shared by reference
         )
 
     def _onCurrentToolChanged(self, toolKey: str, attribsChanged: list[str] | None = None):
